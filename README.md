@@ -15,8 +15,8 @@ This is experimental software for supervised simulation. The rules are candidate
 1. Install 64-bit Python 3.13, 3.12 or 3.11. Extract the entire project into a writable folder.
 2. Sign in to **Paper Trading** in Trader Workstation. In Classic TWS, go to **Edit → Global Configuration → API → Settings**. Enable **ActiveX and Socket Clients**, keep local connections only, and check the paper socket port. Use **7497** for TWS or **4002** for IB Gateway. Leave **Read-Only API** enabled for your first scan.
 3. Double-click `Start.cmd`. The first run creates a local virtual environment and installs the dependencies. Choose your paper app, then **1** to check the connection and **2** to run a read-only scan.
-4. Open any ticker in the report. Check the data dates, test portion, one-direction results and reasons for rejection. If a security lacks sufficient history or permissions it is skipped.
-5. For simulated submissions only, use a dedicated, flat, USD-base paper account. Verify the paper banner and account, turn off **Read-Only API** in the **paper session only**, and select **4** in the launcher. Confirm paper entry mode and type the matching DU account ID locally. Keep TWS and the console running.
+4. Look for `CONNECTION   OK` and a separate `ORDER CHECK` line. The connection test and the scan are read-only even when the ID format passes. A locked order check does not block historical data requests. Open any ticker in the report. Check the data dates, test portion, one-direction results and reasons for rejection. If a security lacks sufficient history or permissions it is skipped.
+5. For simulated submissions only, use a dedicated, flat, USD-base paper account. Verify the paper banner and account, turn off **Read-Only API** in the **paper session only**, and select **4** in the launcher. Confirm paper entry mode and enter the full matching `DU` or `DUR` account ID locally, including every letter. Keep TWS and the console running.
 
 The launcher never asks for an IBKR password. No cloud model, paid AI subscription or model key is needed. IBKR API access and market data permissions are separate requirements. The free demo and delayed quotes may not be sufficient.
 
@@ -90,7 +90,7 @@ To replay your own licensed daily data, put one file per ticker in `data/`, for 
 
 ## Operating limits
 
-- Only localhost, one numeric DU account, a matching account ID in paper mode and the two default paper ports are accepted. Check the TWS paper banner independently. Ports and naming conventions alone cannot certify an external server.
+- Use localhost and the two default paper ports. Orders require one distinct account with `DU` or `DUR` followed by 4–12 digits, and an exact match to the ID you enter locally. Check the TWS paper banner independently. Ports and naming conventions alone cannot certify an external server.
 - Default planned stop risk plus modeled cost is at most 0.25% of USD equity or $500, whichever is smaller. Gross exposure is capped at equity or $150,000. Minimum lot sizes can block orders.
 - The runner requires a flat, dedicated account. It checks positions, non-USD cash, existing orders and prior Atlas executions. Do not mix it with manual orders or a second trading application.
 - One local reservation per **session date** spans all markets. A Sunday-evening FX attempt can consume Monday's slot. Data errors or risk vetoes can leave a session empty.
