@@ -1,0 +1,8 @@
+# USD stock and ETF tickers on SMART. Copy this file to universe.local.toml to edit.
+# Lists are explicit. No market data or trading permissions are implied.
+stocks = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL"]
+etfs = ["SPY", "QQQ", "IWM", "XLF", "XLK"]
+bonds = ["TLT", "IEF", "SHY", "LQD"]
+commodities = ["GLD", "SLV", "DBC"]
+fx = ["EURUSD", "GBPUSD", "AUDUSD"]
+futures = ["MES", "MNQ", "MGC", "MCL", "ZN"]
