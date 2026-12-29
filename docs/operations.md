@@ -4,9 +4,9 @@
 
 1. Use a single local TWS Paper or IB Gateway Paper session. Match port 7497 or 4002. Leave client ID 83 unused by other tools.
 2. Keep the workstation clock synchronized. Sign in through IBKR. Never pass a password or login token to Atlas.
-3. Run `python -m atlas doctor`. A successful check confirms the local socket, the account naming guard and server time. It does not confirm historical coverage, real-time quotes, order permissions or fills.
+3. Run `python -m atlas doctor`. The connection result covers the local socket and server time. The separate order check reports whether the account list fits the paper runner. Both the test and scan stay read-only. It does not confirm historical coverage, real-time quotes, order permissions or fills.
 4. Run `python -m atlas scan --symbols SPY --open`. Review the exact dates and model results. Run a broader scan only after confirming the first feed.
-5. For a supervised paper test, use a dedicated USD-base paper account with no positions or outstanding orders. Check both TWS's paper banner and the DU account ID. Turn off the TWS read-only setting only in that session. Run `python -m atlas paper --symbols SPY --loop` or select paper mode in the launcher.
+5. For a supervised paper test, use a dedicated USD-base paper account with no positions or outstanding orders. Check both TWS's paper banner and the full DU or DUR account ID. Turn off the TWS read-only setting only in that session. Run `python -m atlas paper --symbols SPY --loop` or select paper mode in the launcher.
 6. Keep the terminal and broker window visible. A pass in the report can still fail execution checks. TWS is the source of truth for actual simulated orders, fills and exposure.
 
 ## What to check in TWS
@@ -22,7 +22,10 @@ The machine-wide user directory `~/.atlas-paper/` stores session reservations an
 | Message or symptom | What to check |
 | --- | --- |
 | Socket refused or timed out | Confirm TWS is signed in to paper, API socket clients are enabled, port matches, client ID 83 is free, and TWS has no pending prompts. |
-| Account mismatch | Use the exact single DU ID shown by TWS Paper. Do not edit the prefix guard to accept a live ID. |
+| ID FORMAT OK | Atlas found one distinct DU or DUR ID with 4 to 12 digits. This only checks the format. Confirm the paper banner independently before enabling option 4. |
+| NO-ID or MULTIPLE | Check whether TWS has finished loading and that only one dedicated paper account is connected. |
+| U-ID, DU-FORMAT or OTHER-ID | The account format is unsupported. Check which TWS session owns the port. Never alter the ID to force an order. |
+| MISMATCH | Enter the complete DU or DUR ID shown by TWS Paper, including the R when present. Do not edit the prefix guard to accept a live ID. |
 | No historical bars or error 162 | Inspect market data permissions, history availability, broker messages and request pacing. Wait before retrying. |
 | Ambiguous contract or error 200 | Inspect ticker, venue, currency and primary exchange. The runner will not pick among several matches. |
 | Frozen or delayed feed | Review API data permissions. A displayed last price is insufficient for a paper entry. |
