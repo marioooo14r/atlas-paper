@@ -18,18 +18,58 @@ RISK_FRACTION = 0.0025
 MAX_RISK_USD = 500.0
 MAX_NOTIONAL_USD = 150_000.0
 PAPER_PORTS = (7497, 4002)
+PAPER_ID = re.compile(r"(DUR|DU)[0-9]{4,12}")
+
+
+def _account_ids(accounts: list[str]) -> list[str]:
+    """Keep distinct broker IDs. Never abbreviate, alter a prefix or drop an unknown ID."""
+    return list(dict.fromkeys(a.strip() if isinstance(a, str) else "" for a in accounts))
 
 
 def account_guard(port: int, accounts: list[str], expected: str | None = None) -> str:
     if port not in PAPER_PORTS:
         raise Blocked("Only default TWS or Gateway paper ports are allowed")
-    if len(accounts) != 1 or not re.fullmatch(r"DU[0-9]{4,12}", accounts[0]):
+    ids = _account_ids(accounts)
+    if not ids or not all(ids):
+        raise Blocked("NO-ID | Account list incomplete. Wait for TWS to finish loading and retry.")
+    if len(ids) != 1:
+        matched = sum(bool(PAPER_ID.fullmatch(a)) for a in ids)
         raise Blocked(
-            "Requires one dedicated DU paper account. Live, demo and mixed sessions blocked."
+            f"MULTIPLE | {len(ids)} distinct IDs, {matched} match DU or DUR. "
+            "Use a dedicated single-account paper session."
         )
-    if expected is not None and expected != accounts[0]:
-        raise Blocked("Paper account mismatch")
-    return accounts[0]
+    account = ids[0]
+    if not PAPER_ID.fullmatch(account):
+        if re.fullmatch(r"UR?[0-9]+", account):
+            raise Blocked(
+                "U-ID | A U or UR ID may be live. Confirm Paper Trading on the TWS login screen "
+                "and check which session owns this API port."
+            )
+        if account.startswith("DU"):
+            raise Blocked(
+                "DU-FORMAT | Expected DU or DUR followed by 4 to 12 digits. Check the paper account "
+                "number in TWS. Keep the ID private."
+            )
+        raise Blocked(
+            "OTHER-ID | One ID outside the supported DU and DUR formats. Verify the paper login "
+            "and its API port. Keep the ID private."
+        )
+    if expected is not None and expected != account:
+        raise Blocked("MISMATCH | Paper account ID entered locally differs from TWS.")
+    return account
+
+
+def account_diagnostic(port: int, accounts: list[str]) -> str:
+    """Describe order eligibility without printing account numbers or requesting balances."""
+    try:
+        account = account_guard(port, accounts)
+    except Blocked as exc:
+        return f"ORDER CHECK  LOCKED  {exc}"
+    prefix = "DUR" if account.startswith("DUR") else "DU"
+    return (
+        f"ORDER CHECK  ID FORMAT OK ({prefix}) | One matching account format. "
+        "Check the paper banner in TWS before using option 4."
+    )
 
 
 @dataclass(frozen=True)

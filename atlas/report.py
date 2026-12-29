@@ -16,7 +16,7 @@ SIDE = {0: "—", 1: "Long", -1: "Short"}
 
 
 def clean(message: str) -> str:
-    return re.sub(r"\bD?U[0-9]{4,}\b", "[account]", message)
+    return re.sub(r"(?i)(?<![a-z0-9])D?UR?[0-9]+", "[account]", message)
 
 
 def number(n, sign=True):

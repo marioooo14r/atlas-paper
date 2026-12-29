@@ -17,7 +17,7 @@ from .broker import Broker
 from .markets import NY, Blocked, clock, universe, window
 from .report import clean, summary, write_reports
 from .research import research
-from .risk import PAPER_PORTS, Journal, account_guard
+from .risk import PAPER_ID, PAPER_PORTS, Journal
 
 
 def parser():
@@ -29,7 +29,10 @@ def parser():
         ("scan", "Read IBKR history and write a decision report. Never send orders."),
         ("paper", "Enable guarded paper entries during the first 15 minutes of a session."),
         ("replay", "Test local CSV files without a broker connection."),
-        ("doctor", "Test the local paper socket and account guard without orders."),
+        (
+            "doctor",
+            "Test the local IBKR socket and clock, then report paper eligibility separately.",
+        ),
         ("halt", "Persistently block new entries. Existing orders and positions remain in TWS."),
         ("resume", "Remove an entry lock after manual reconciliation in TWS."),
     ]:
@@ -114,7 +117,11 @@ def run_connected(args, items, account=None, journal=None):
     source = "IBKR / daily prices / " + ("paper session" if account else "read-only scan")
     with Broker(args.port, account) as b:
         now = b.now()
-        print(f"IBKR paper guard passed   {now.astimezone(NY):%Y-%m-%d %H:%M:%S %Z}", flush=True)
+        if account:
+            print(f"Paper ID matched   {now.astimezone(NY):%Y-%m-%d %H:%M:%S %Z}", flush=True)
+        else:
+            print("READ-ONLY SCAN  |  Orders disabled", flush=True)
+            print(b.diagnostic(), flush=True)
         if account:
             items = [i for i in items if clock(i.sec, now).accepts(now)]
             if not items:
@@ -169,18 +176,26 @@ def paper(args, items):
     journal = Journal()
     if journal.halt.exists():
         raise Blocked(f"Entry lock is active at {journal.halt}. Check TWS before resuming.")
-    account = os.environ.get("ATLAS_PAPER_ACCOUNT", "").strip()
+    account = os.environ.get("ATLAS_PAPER_ACCOUNT", "").strip().upper()
     if not account:
-        account = input(
-            "Dedicated USD paper account ID (DU digits only, never enter a password): "
-        ).strip()
-    account_guard(args.port, [account])
-    print("PAPER ENABLED | one attempt per session | Ctrl+C stops new entries only")
+        account = (
+            input(
+                "Check the Paper Trading banner. Enter the full DU or DUR account ID locally, never a password: "
+            )
+            .strip()
+            .upper()
+        )
+    if not PAPER_ID.fullmatch(account):
+        raise Blocked(
+            "Enter the full DU or DUR paper account ID with 4 to 12 digits. Keep the letters."
+        )
+    print("Checking paper account | one attempt per session | Ctrl+C stops new entries only")
     if not args.loop:
         return run_connected(args, items, account, journal)
     # Verify the chosen account up front, even if markets are shut.
     with Broker(args.port, account) as b:
         b.now()
+        print("Paper ID matched. Waiting for scheduled entry windows.", flush=True)
     seen = set()
     last_wait = None
     while True:
@@ -215,9 +230,13 @@ def main(argv=None):
     try:
         if args.command == "doctor":
             with Broker(args.port) as b:
+                now = b.now()
                 print(
-                    f"OK  Paper account guard and clock passed. {b.now().astimezone(NY):%Y-%m-%d %H:%M:%S %Z}"
+                    f"CONNECTION   OK  |  localhost port {args.port}  |  "
+                    f"{now.astimezone(NY):%Y-%m-%d %H:%M:%S %Z}"
                 )
+                print("READ-ONLY    Option 2 can request history. No orders are enabled here.")
+                print(b.diagnostic())
             return 0
         if args.command == "halt":
             journal = Journal()

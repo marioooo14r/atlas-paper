@@ -13,7 +13,7 @@ from ib_async import IB, ContFuture, Contract, ContractDetails, Forex, Future, S
 
 from .markets import Blocked, Clock, Instrument, clock, window
 from .research import Result, research
-from .risk import PAPER_PORTS, Journal, Plan, Quote, account_guard, plan
+from .risk import PAPER_PORTS, Journal, Plan, Quote, account_diagnostic, account_guard, plan
 
 
 @dataclass
@@ -273,9 +273,9 @@ class Broker:
                 raiseSyncErrors=True,
                 fetchFields=StartupFetch(0),
             )
-            account = self.verify()
+            self.check_connection()
             if self.expected is not None:
-                self.ib.reqAccountUpdates(account)
+                self.ib.reqAccountUpdates(self.verify())
             return self
         except BaseException:
             self.ib.disconnect()
@@ -284,9 +284,19 @@ class Broker:
     def __exit__(self, *args):
         self.ib.disconnect()
 
-    def verify(self) -> str:
+    def check_connection(self) -> None:
         if not self.ib.isConnected():
-            raise Blocked("Paper session disconnected")
+            raise Blocked("IBKR socket disconnected")
+
+    def diagnostic(self) -> str:
+        self.check_connection()
+        return account_diagnostic(self.port, self.ib.managedAccounts())
+
+    def verify(self) -> str:
+        """Only explicit paper mode may enter account-management or submission paths."""
+        self.check_connection()
+        if not self.expected:
+            raise Blocked("Read-only mode")
         return account_guard(self.port, self.ib.managedAccounts(), self.expected)
 
     def now(self) -> datetime:
@@ -296,7 +306,10 @@ class Broker:
         return now
 
     def study(self, item: Instrument) -> Study:
-        self.verify()
+        if self.expected is None:
+            self.check_connection()
+        else:
+            self.verify()
         ins, details = resolve(self.ib, item)
         c = clock(ins.sec, self.now())
         raw = get_bars(self.ib, ins, details.contract, "6 Y")
