@@ -345,3 +345,115 @@ def test_disappearing_exit_after_acknowledgement(monkeypatch):
     ib = broker(monkeypatch).ib
     with pytest.raises(Blocked, match="without two"):
         monitor_parent(ib, [leg("Filled", 10), leg("Submitted"), leg("Cancelled")])
+
+
+@pytest.mark.parametrize(
+    "accounts,summary",
+    [
+        (["DUR000001"], "ID FORMAT OK (DUR)"),
+        (["DU000001"], "ID FORMAT OK (DU)"),
+        (["DUR000001", "DUR000001"], "ID FORMAT OK (DUR)"),
+        (["U000001"], "LOCKED  U-ID"),
+        (["UR000001"], "LOCKED  U-ID"),
+        (["DU000001", "DUR000001"], "LOCKED  MULTIPLE"),
+        (["DUR000001", "U000001"], "LOCKED  MULTIPLE"),
+        (["DUX000001"], "LOCKED  DU-FORMAT"),
+        (["OTHER000001"], "LOCKED  OTHER-ID"),
+        ([], "LOCKED  NO-ID"),
+    ],
+)
+def test_read_only_doctor_never_uses_order_access(monkeypatch, capsys, accounts, summary):
+    from atlas.cli import main
+
+    ib = Mock()
+    ib.isConnected.return_value = True
+    ib.managedAccounts.return_value = accounts
+    ib.reqCurrentTime.side_effect = lambda: datetime.now(UTC)
+    monkeypatch.setattr("atlas.broker.IB", lambda: ib)
+    monkeypatch.setenv("ATLAS_PAPER_ACCOUNT", "DUR000001")
+    assert main(["doctor"]) == 0
+    output = capsys.readouterr().out
+    assert "CONNECTION   OK" in output and summary in output
+    assert "000001" not in output
+    assert ib.connect.call_args.kwargs["readonly"] is True
+    ib.reqAccountUpdates.assert_not_called()
+    ib.reqPositions.assert_not_called()
+    ib.placeOrder.assert_not_called()
+    ib.disconnect.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "U000001",
+        "UR000001",
+        "DUR",
+        "DUR12",
+        "DUR000001X",
+        "DURR000001",
+        "DUR 000001",
+        "DUR1234567890123",
+        "DUR000002",
+        "DU000001",
+    ],
+)
+def test_dur_account_cannot_replace_different_id(monkeypatch, bad):
+    ib = Mock()
+    ib.isConnected.return_value = True
+    ib.managedAccounts.return_value = [bad]
+    monkeypatch.setattr("atlas.broker.IB", lambda: ib)
+    with pytest.raises(Blocked):
+        with Broker(7497, "DUR000001"):
+            pytest.fail("A mismatched account reached paper mode")
+    ib.reqAccountUpdates.assert_not_called()
+    ib.placeOrder.assert_not_called()
+
+
+def test_dur_entry_path_preserves_r_on_all_legs(sample, tmp_path, monkeypatch):
+    b = broker(monkeypatch)
+    b.expected = "DUR000001"
+    ib = b.ib
+    ib.managedAccounts.return_value = [b.expected]
+    ib.placeOrder.side_effect = [leg("Filled", 96), leg("Submitted"), leg("PreSubmitted")]
+    s = Study(approved(sample), clock("STK", NOW), details(), 100)
+    with b:
+        b.submit(s, Journal(tmp_path), Mock())
+    ib.reqAccountUpdates.assert_called_once_with("DUR000001")
+    assert [c.args[1].account for c in ib.placeOrder.call_args_list] == ["DUR000001"] * 3
+
+
+def test_read_only_scan_permits_history_but_not_orders(bars, tmp_path, monkeypatch):
+    b = broker(monkeypatch)
+    b.expected = None
+    ib = b.ib
+    ib.managedAccounts.return_value = ["U000001", "DUR000001"]
+    ib.reqContractDetails.return_value = [details()]
+    ib.reqHistoricalData.return_value = [
+        BarData(date=x.Index.date(), open=x.open, high=x.high, low=x.low, close=x.close)
+        for x in bars.itertuples()
+    ]
+    with b:
+        s = b.study(SPY)
+        assert len(s.result.rules) == 20
+        with pytest.raises(Blocked, match="Read-only"):
+            b.submit(s, Journal(tmp_path), Mock())
+    ib.reqAccountUpdates.assert_not_called()
+    ib.placeOrder.assert_not_called()
+
+
+def test_mask_paper_and_live_ids():
+    from atlas.report import clean
+
+    assert clean("DU000001 DUR000001 UR000001 U000001") == "[account] [account] [account] [account]"
+
+
+def test_matching_dur_cli_never_removes_the_r(tmp_path, monkeypatch):
+    from atlas.cli import main
+
+    monkeypatch.setattr("atlas.cli.Journal", lambda: Journal(tmp_path))
+    monkeypatch.delenv("ATLAS_PAPER_ACCOUNT", raising=False)
+    monkeypatch.setattr("builtins.input", lambda _: " dur000001 ")
+    run = Mock(return_value=0)
+    monkeypatch.setattr("atlas.cli.run_connected", run)
+    assert main(["paper", "--symbols", "SPY"]) == 0
+    assert run.call_args.args[2] == "DUR000001"
