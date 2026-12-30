@@ -20,7 +20,7 @@ from atlas.broker import (
     resolve,
 )
 from atlas.markets import Blocked, clock, instrument
-from atlas.research import Rule, Stats
+from atlas.research import Calibration, Rule, Stats
 from atlas.risk import Journal, Quote, account_guard, plan
 
 NOW = datetime(2026, 12, 29, 14, 32, tzinfo=UTC)
@@ -33,7 +33,9 @@ def approved(sample):
     ok = Stats(n=35, ev=0.15, stress=0.1)
     return replace(
         sample,
-        rules=[Rule("Example", ok, ok, 1, ok, 0.2, True)],
+        rules=[
+            Rule("Example", ok, ok, 1, ok, 0.2, True, Calibration(35, 0.6, 2, 1, 0.04, 0.03, 8))
+        ],
         pick=0,
         reasons=[],
         close=100.0,
@@ -176,7 +178,7 @@ def test_restart_duplicate_and_crash(tmp_path):
     j.resume()
     j.check(NOW.date() + timedelta(days=1))
     with pytest.raises(Blocked):
-        j.check(NOW.date())
+        j.check(NOW.date(), "SPY")
     j.lock("manual")
     with pytest.raises(Blocked):
         j.check(NOW.date() + timedelta(days=1))
@@ -457,3 +459,190 @@ def test_matching_dur_cli_never_removes_the_r(tmp_path, monkeypatch):
     monkeypatch.setattr("atlas.cli.run_connected", run)
     assert main(["paper", "--symbols", "SPY"]) == 0
     assert run.call_args.args[2] == "DUR000001"
+
+
+def execution(ref, seq="a.b.1.01", side="BOT", qty=10, price=100.1, fee=None, account=ACCT):
+    from ib_async import CommissionReport, Execution, Fill
+
+    e = Execution(
+        execId=seq,
+        time=NOW,
+        acctNumber=account,
+        side=side,
+        shares=Decimal(qty),
+        price=Decimal(str(price)),
+        orderRef=ref,
+    )
+    report = (
+        CommissionReport(seq, Decimal(str(fee)), "USD") if fee is not None else CommissionReport()
+    )
+    return Fill(details().contract, e, report, NOW)
+
+
+@pytest.mark.parametrize(
+    "side,action,price,expected",
+    [(1, "BOT", 100.1, 10), (1, "BOT", 99.99, -1), (-1, "SLD", 99.98, 1 / 99.99 * 100)],
+)
+def test_partial_delayed_fee_replay_and_correction(
+    tmp_path, sample, monkeypatch, side, action, price, expected
+):
+    import json
+
+    from atlas.shadow import capture, comparison
+
+    j = Journal(tmp_path)
+    b = broker(monkeypatch)
+    result = approved(sample)
+    result.candidate.side = side
+    p = plan(result, Q, 100000, NOW)
+    ref = "ATLAS-20261229-999"
+    j.reserve(NOW.date(), "SPY", ref=ref, p=p, q=Q, nav=100000, signal=100)
+    capture(j, result, NOW.date(), NOW, ("unconfirmed", "Partial fill", ref))
+    original = execution(ref, side=action, price=price)
+    b.ib.reqExecutions.return_value = [original]
+    b.sync(j)
+    fill = j.snapshot()["fills"][0]
+    assert fill["fee"] is None
+    assert fill["slippage"] == pytest.approx(expected)
+    assert comparison(j.snapshot())["taken"]["pending"] == 1
+    assert comparison(j.snapshot())["skipped"]["pending"] == 0
+    delayed = execution(ref, side=action, price=price, fee="0.13")
+    b._on_fill(None, delayed, delayed.commissionReport)
+    b._on_fill(None, original)
+    assert j.snapshot()["fills"][0]["fee"] == 0.13
+    extra = execution(ref, "a.b.2.01", action, qty=3, price=price, fee=0)
+    revised = execution(ref, "a.b.1.02", action, qty=7, price=100)
+    for f in [extra, extra, revised, delayed, execution(ref, "a.b.3.01", account="DU009999")]:
+        j.fill(f, ACCT)
+    saved = Journal(tmp_path).snapshot()
+    assert len(saved["fills"]) == 2 and sum(x["qty"] for x in saved["fills"]) == 10
+    assert {x["fee"] for x in saved["fills"]} == {0, None}
+    assert saved["entries"][0]["bid"] == 99.99 and saved["entries"][0]["ask"] == 100
+    assert saved["entries"][0]["signal"] == 100
+    assert ACCT not in json.dumps(saved)
+    j.record(NOW.date(), "review required", "SPY")
+    with pytest.raises(Blocked, match="Unresolved"):
+        j.reserve(NOW.date(), "QQQ")
+    assert j.usage(NOW.date())["used"] == 1
+
+
+def study_for(sample, symbol="SPY", conid=999):
+    d = details()
+    d.contract.symbol = symbol
+    d.contract.conId = conid
+    r = replace(approved(sample), instrument=instrument(symbol, "etfs"))
+    return Study(r, clock("STK", NOW), d, 100)
+
+
+def test_next_entry_requires_confirmed_flat_and_matching_exit(sample, tmp_path, monkeypatch):
+    b = broker(monkeypatch)
+    ib = b.ib
+    ib.placeOrder.side_effect = [leg("Filled", 96), leg("Submitted"), leg("PreSubmitted")] * 2
+    j = Journal(tmp_path)
+    b.submit(study_for(sample), j, Mock())
+    ref = j.snapshot()["entries"][0]["ref"]
+    second = study_for(sample, "QQQ", 1001)
+    ib.reqExecutions.return_value = [execution(ref, qty=96)]
+    with pytest.raises(Blocked, match="exit fills"):
+        b.submit(second, j, Mock())
+    ib.reqExecutions.return_value.append(execution(ref, "a.b.2.01", side="SLD", qty=96))
+    ib.reqAllOpenOrders.return_value = [object()]
+    with pytest.raises(Blocked, match="order already"):
+        b.submit(second, j, Mock())
+    ib.reqAllOpenOrders.return_value = []
+    ib.reqPositions.return_value = [SimpleNamespace(position=1)]
+    with pytest.raises(Blocked, match="not flat"):
+        b.submit(second, j, Mock())
+    ib.reqPositions.return_value = []
+    assert j.usage(NOW.date())["used"] == 1
+    b.submit(second, j, Mock())
+    assert [r["state"] for r in j.snapshot()["entries"]] == ["open", "closed"]
+    assert ib.placeOrder.call_count == 6 and j.usage(NOW.date())["used"] == 2
+    assert j.snapshot()["entries"][0]["ref"] != ref
+    with pytest.raises(Blocked, match="Duplicate"):
+        b.submit(second, Journal(tmp_path), Mock())
+    assert ib.placeOrder.call_count == 6
+
+
+def test_multiple_candidates_expiry_and_restart(sample, tmp_path, monkeypatch):
+    import json
+
+    from atlas import cli
+    from atlas.config import DEFAULT
+
+    j = Journal(tmp_path)
+    b = broker(monkeypatch)
+    monkeypatch.setattr(cli, "Broker", lambda *a: b)
+    monkeypatch.setattr(cli, "datetime", Mock(now=lambda tz: NOW))
+    monkeypatch.setattr(
+        "atlas.broker.monitor_parent", lambda *_: "Entry cancelled or expired without fills"
+    )
+    b.ib.placeOrder.side_effect = [leg("Submitted"), leg("Submitted"), leg("PreSubmitted")] * 2
+    studies = [study_for(sample), study_for(sample, "QQQ", 1000)]
+    b.study = Mock(side_effect=studies)
+    args = SimpleNamespace(loop=True, out=tmp_path / "out", open=False, port=7497, settings=DEFAULT)
+    items = [s.result.instrument for s in studies]
+    cli.run_connected(args, items, ACCT, j)
+    snap = j.snapshot()
+    assert len(snap["entries"]) == 2 and all(r["state"] == "unfilled" for r in snap["entries"])
+    paper_report = json.loads((args.out / "paper.json").read_bytes())
+    assert "Net model EV" in paper_report["execution"]
+    d = paper_report["dashboard"]
+    assert d["groups"]["unfilled"]["pending"] == 2 and d["usage"]["remaining"] == 48
+    assert "No confirmed fill" in (args.out / "paper.html").read_text(encoding="utf-8")
+    cli.run_connected(args, items, ACCT, Journal(tmp_path))
+    assert b.ib.placeOrder.call_count == 6 and b.study.call_count == 2
+
+
+def test_cost_gate_at_actual_size_is_mandatory(sample):
+    r = approved(sample)
+    r.candidate.calibration = Calibration(35, 0.38, 2, 1, 0.04, 0.03, 8)
+    assert plan(r, Q, 100000, NOW).empirical_usd > 0
+    # Min ticket cost on a small position raises the break-even probability.
+    with pytest.raises(Blocked, match="Cost gate"):
+        plan(r, Q, 3000, NOW)
+
+
+def test_unknown_broker_execution_blocks_without_new_reservation(sample, tmp_path, monkeypatch):
+    b = broker(monkeypatch)
+    b.ib.reqExecutions.return_value = [execution("ATLAS-20261229-440")]
+    j = Journal(tmp_path)
+    with pytest.raises(Blocked, match="Unmatched"):
+        b.submit(study_for(sample), j, Mock())
+    assert not j.snapshot()["entries"]
+    b.ib.placeOrder.assert_not_called()
+
+
+def test_cluster_cap_enforced_before_reserving(sample, tmp_path, monkeypatch):
+    from atlas.config import DEFAULT
+
+    b = broker(monkeypatch)
+    j = Journal(tmp_path, replace(DEFAULT, cluster_fraction=0.001))
+    with pytest.raises(Blocked, match="Correlated"):
+        b.submit(study_for(sample), j, Mock())
+    assert not j.snapshot()["entries"]
+    b.ib.placeOrder.assert_not_called()
+
+
+def test_console_late_start_never_submits(monkeypatch, tmp_path, capsys):
+    from atlas import cli
+    from atlas.config import DEFAULT
+    from atlas.markets import universe
+
+    start = datetime(2026, 12, 29, 20, 20, tzinfo=UTC)
+    b = broker(monkeypatch)
+    b.now = lambda: start
+    monkeypatch.setattr(cli, "Broker", lambda *a: b)
+    monkeypatch.setattr(
+        cli, "datetime", Mock(now=Mock(side_effect=[start, start + timedelta(seconds=10)]))
+    )
+    monkeypatch.setenv("ATLAS_PAPER_ACCOUNT", ACCT)
+    monkeypatch.setattr(cli.time, "sleep", Mock(side_effect=[None, KeyboardInterrupt]))
+    args = SimpleNamespace(loop=True, out=tmp_path / "out", open=False, port=7497, settings=DEFAULT)
+    with pytest.raises(KeyboardInterrupt):
+        cli.paper_exclusive(args, universe(), Journal(tmp_path))
+    msg = capsys.readouterr().out
+    assert "01:55:00" in msg and "01:54:50" in msg and "00:15-00:30" in msg
+    assert "0/50" in msg and "50 remaining" in msg and ACCT not in msg
+    b.ib.placeOrder.assert_not_called()
+    b.ib.reqHistoricalData.assert_not_called()
