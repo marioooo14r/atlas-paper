@@ -1,100 +1,75 @@
-# Atlas Paper
+# Atlas Paper v2
 
-**Daily strategy selection for Interactive Brokers paper trading.** Atlas tests 20 long/short rules on each instrument, trains a small model locally, then records which candidate it would take or why it would stay flat. The order runner is optional. There is no live-account mode.
+**Experimental research framework for supervised Interactive Brokers paper trading. Not financial advice.** There is no live mode. The 20 daily rules are candidates. A research pass, a simulated fill and a profitable trade are three different outcomes.
 
-| Coverage | Research | Execution |
+[![Python tests](https://github.com/marioooo14r/atlas-paper/actions/workflows/tests.yml/badge.svg)](https://github.com/marioooo14r/atlas-paper/actions/workflows/tests.yml)
+[Research and rules](docs/research.md) · [Operation and recovery](docs/operations.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT](LICENSE)
+
+## Try it without an account
+
+Extract the ZIP into a writable folder. Use Python 3.11–3.13. On Windows run `.\Start.cmd --demo` from PowerShell or double-click `Start.cmd` and choose **D**. The first setup installs dependencies from PyPI into a local virtual environment and needs internet. No TWS login, broker connection, credentials or model key is needed for the demo.
+
+For any OS, install once with `python -m pip install -e .` inside a virtual environment. Then one command runs the complete offline demo.
+
+```sh
+python -m atlas --demo
+```
+
+The local HTML opens automatically. Use `--no-open` on a headless machine. Look in `reports/demo/latest.html` for two observations, resolved and pending shadow setups, and the five-year study. `atlas/sample.csv` is a redistributable synthetic OHLC series with anonymous symbol SAMPLE. It uses US session dates and seeded random prices. It contains no customer or exchange data. Demo decisions live in temporary storage and never enter your paper journal.
+
+## What happens at an opening?
+
+Atlas requests up to six years of daily prices for each selected instrument. It uses the last five calendar years through the most recent **completed** session and requires 200 earlier seed bars for paper entries.
+
+1. Simulate all 20 long/short rules from the next open. Count stops first on ambiguous bars. Include round-trip costs and a modeled charge per overnight bar.
+2. Train a local Extra Trees model on the first three years. Penalize unstable returns across chronological thirds and exclude undersampled rules. Replay the frozen selector on the final two years.
+3. Check sample counts, same-direction results, double-cost stress, and the calibrated gross win probability against break-even plus a safety margin. Recheck costs at the proposed size. Display expected net R and the sized dollar estimate before dispatch.
+4. Process independently approved instruments in descending stability-adjusted score. Before **each** simulated bracket, verify the paper account, session, broker hours, contract, liquidity, risk, exposure, fresh quote, cash, positions, pending orders and local journal.
+5. Record the decision, quote, order state and broker-reported execution details locally. Later scans can resolve earlier shadows. Read-only scans never send orders.
+
+**50 is a ceiling on distinct parent attempts across all markets for one session date.** A bracket consumes one slot, including cancellations, rejections and unfilled entries. A risk veto consumes none. One daily winner per symbol means the default 25-symbol list can produce at most 25 attempts. The runner must be flat with zero pending orders before trying another candidate. It never forces a close or repeats a setup. A position that remains open can block the rest of the session.
+
+## Windows and local reports
+
+1. Stop older runners before upgrading. Keep `~/.atlas-paper/` intact. Verify the **Paper Trading** banner independently in TWS. In the paper API settings enable socket clients on localhost. Use 7497 for TWS Paper or 4002 for Gateway Paper. Keep **Read-Only API** enabled for testing and scans.
+2. In `Start.cmd` choose your paper application. Option **1** tests the socket and shows masked account eligibility. Option **2** runs read-only research. Option **3** opens the latest report. Check instrument dates, errors and thresholds.
+3. Option **4** is exclusively for supervised paper submissions and requires explicit confirmation, a dedicated flat USD-base account and a matching full DU or DUR ID entered locally. Order submission requires write access in the verified paper session. Never enable it on a live session. Ports and identifier patterns alone cannot certify a server. No password belongs in Atlas.
+4. The console shows the next 15-minute window in Bucharest and New York, time remaining, attempts used and slots left. It refreshes while waiting. The HTML is a snapshot. Waiting does not imply a scan took place. Keep the computer awake with TWS running. No automatic catch-up.
+5. Review `reports/latest.html` and `reports/latest.json`. Expand a session for every skip reason, then an instrument for the 20 rules. `reports/paper.html` and `paper.json` preserve the last paper report across later scans. `trades.csv` contains historical simulations only. Keep all output private.
+
+**Ctrl+C and option 5 stop new entries only. Outstanding brackets and positions remain in TWS.** Inspect every fill, partial fill, cancellation and exit leg. Option 6 requires manual reconciliation. Never clear a journal to force a retry. See the [recovery checklist](docs/operations.md).
+
+## Markets and timing
+
+| Instruments | Product | Typical opening window, New York |
 | --- | --- | --- |
-| 25 instruments in the starter watchlist | Five calendar years of daily bars plus indicator history | One simulated bracket attempt per session date |
-| Stocks, ETFs, spot FX and dated futures | Extra Trees regression, chronological test and double-cost check | Local TWS Paper or IB Gateway Paper |
-| Rates and commodities through funds or futures | Expected value in R and a dollar estimate for a sized entry | Entry limit, stop and profit target |
+| AAPL, MSFT, NVDA, AMZN, GOOGL | US stocks | 09:30–09:45 |
+| SPY, QQQ, IWM, XLF, XLK | Equity ETFs | 09:30–09:45 |
+| TLT, IEF, SHY, LQD | Bond ETFs | 09:30–09:45 |
+| GLD, SLV, DBC | Commodity ETFs | 09:30–09:45 |
+| EURUSD, GBPUSD, AUDUSD | Spot FX | 17:15–17:30 Sunday through Thursday |
+| MES, MNQ, MGC, MCL, ZN | Dated futures | Typically 18:00–18:15 the preceding evening |
 
-This is experimental software for supervised simulation. The rules are candidates, with no claim that these are the best strategies or that the system is profitable. An order can lose more than its planned stop. The integration tests use a mocked broker and cannot establish how a specific TWS installation will fill an order.
+US stocks and futures use XNYS and CMES calendars. The FX weekday calendar excludes January 1 and December 25. Product schedules can vary. Broker trading hours must also pass before routing. Sunday-evening FX and futures share Monday's session limit with US stocks. The local countdown applies DST independently for each city.
 
-## First run on Windows
+Futures use continuous history and an exact, dated contract match only. Missing exact expiry blocks routing. **MGC and ZN need a verified contract-specific first notice date** in your private configuration. No automatic roll or delivery management. The watchlist provides bond and commodity exposure through funds or futures. There is no cash-bond, physical commodity, crypto or options route.
 
-1. Install 64-bit Python 3.13, 3.12 or 3.11. Extract the entire project into a writable folder.
-2. Sign in to **Paper Trading** in Trader Workstation. In Classic TWS, go to **Edit → Global Configuration → API → Settings**. Enable **ActiveX and Socket Clients**, keep local connections only, and check the paper socket port. Use **7497** for TWS or **4002** for IB Gateway. Leave **Read-Only API** enabled for your first scan.
-3. Double-click `Start.cmd`. The first run creates a local virtual environment and installs the dependencies. Choose your paper app, then **1** to check the connection and **2** to run a read-only scan.
-4. Look for `CONNECTION   OK` and a separate `ORDER CHECK` line. The connection test and the scan are read-only even when the ID format passes. A locked order check does not block historical data requests. Open any ticker in the report. Check the data dates, test portion, one-direction results and reasons for rejection. If a security lacks sufficient history or permissions it is skipped.
-5. For simulated submissions only, use a dedicated, flat, USD-base paper account. Verify the paper banner and account, turn off **Read-Only API** in the **paper session only**, and select **4** in the launcher. Confirm paper entry mode and enter the full matching `DU` or `DUR` account ID locally, including every letter. Keep TWS and the console running.
+## Configuration and reproducibility
 
-The launcher never asks for an IBKR password. No cloud model, paid AI subscription or model key is needed. IBKR API access and market data permissions are separate requirements. The free demo and delayed quotes may not be sufficient.
+Copy [atlas/costs.json](atlas/costs.json) to `costs.local.json` in the project root for private edits. The Windows launcher loads this copy for scan and paper modes. With the CLI, pass `--config costs.local.json`. Restart after changes. Illustrative defaults cover stock, ETF, FX and futures commission, spread, slippage and financing or roll assumptions. See [settings and units](docs/research.md). Copy `atlas/universe.toml` to `universe.local.toml` and pass `--watchlist universe.local.toml` for a custom list. Additional products require explicit specifications.
 
-## PowerShell
-
-Run from the extracted project directory. If the launcher already installed dependencies, skip the first two commands.
-
-```powershell
-py -3.13 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e .
-.\.venv\Scripts\python.exe -m atlas doctor
-.\.venv\Scripts\python.exe -m atlas scan --symbols SPY,TLT,GLD,AAPL,EURUSD --open
+```sh
+python -m atlas doctor
+python -m atlas scan --symbols SPY,TLT,GLD,AAPL,EURUSD --open
+python -m atlas replay data --symbols SPY --as-of 2026-12-28 --open
 ```
 
-Append `--port 4002` to a connected command for IB Gateway. The example below can submit simulated orders during scheduled windows. Without `--loop`, paper mode checks only the current window.
+Append `--port 4002` for Gateway. Offline replay expects your own licensed, chronological `data/SYMBOL.csv` with `date,open,high,low,close` and YYYY-MM-DD session **closing** dates. Use regular US equity hours, FX midpoint and consistent rolled history. Provide at least five years, preferably six. A short warm-up is flagged. Replay has no order path.
 
-```powershell
-.\.venv\Scripts\python.exe -m atlas paper --loop
-```
+## Limits of this evidence
 
-Press **Ctrl+C** to stop the runner. To persistently disable new entries from another terminal, run the following.
+Daily bars hide intraday sequencing, queue position, limit fill probability and partial executions. No simulation of borrow availability, dividends, exact carry calendars or individual futures rolls. The watchlist can introduce survivorship bias. The holdout also screens current picks, so it cannot independently validate the final filtered strategy. Overlapping signals and repeated testing can overstate confidence. A stop is not a guaranteed maximum loss. Paper results may differ from actual market execution.
 
-```powershell
-.\.venv\Scripts\python.exe -m atlas halt
-```
+Run `python -m pip install -e ".[test]"`, `python -m ruff check atlas tests` and `python -m pytest -q` for the offline suite. CI also runs the demo on Windows and Linux with Python 3.11 and 3.13. Tests use synthetic data and mocked broker responses. No automated test certifies your TWS installation.
 
-**Stopping the program leaves positions and submitted orders in TWS.** Inspect the paper account, especially after rejection, partial fill, loss of connection or an application crash. Check the stop and target against the actual filled quantity. After reconciling, `python -m atlas resume` clears the local lock and retains the daily reservation.
-
-On Linux or macOS, use `python3 -m venv .venv`, `source .venv/bin/activate`, then `python -m pip install -e .` and `python -m atlas scan`.
-
-## What gets tested
-
-For each opening window Atlas requests six years from IBKR. Up to 220 preceding sessions seed the indicators. The rolling five-year sample ends on the most recent completed session. A paper order needs at least 200 bars before the test window. The current unfinished bar supplies only an opening reference for entry checks.
-
-1. Simulate all 20 rules with signals at the close and entry at the next open. Count stops before targets on an ambiguous bar. Include adverse gaps and estimated costs.
-2. Fit an Extra Trees regressor on resolved trades from the first three years. It estimates net return per unit of risk using market conditions, direction and strategy identity.
-3. Freeze the model. Test the selection process and each rule over the final two years. No label crosses the split. Report unresolved trades separately.
-4. Pick the highest forecast among eligible active rules. Veto weak, expensive or undersampled picks. Among passing instruments at the same opening, only the highest forecast advances to order checks.
-5. Verify the broker session, account, open orders, positions, price, quoted spread, lot size and risk limit. Write the proposed order and estimated EV to disk before submission.
-
-**1 R** is the intended dollar distance from entry to stop, excluding fees. If the model estimates +0.12 R for a position risking $100, the forecast is +$12 before any additional ticket-cost adjustment. That is an estimate across comparable outcomes. It is not a promised profit on one trade. A model forecast and the historical average can disagree.
-
-See [Research notes and all 20 rules](docs/research.md) for formulas, minimum samples and limitations. The reported selector results are per instrument. They do not represent returns on a combined, executable portfolio.
-
-## Supported markets
-
-| Instruments | Trade route | Scheduled window in New York time |
-| --- | --- | --- |
-| AAPL, MSFT, NVDA, AMZN, GOOGL | US stocks through SMART | First 15 minutes from the regular open, usually 09:30 |
-| SPY, QQQ, IWM, XLF, XLK | US ETFs | Same equity session |
-| TLT, IEF, SHY, LQD | Bond ETFs | Same equity session |
-| GLD, SLV, DBC | Commodity ETFs | Same equity session |
-| EURUSD, GBPUSD, AUDUSD | USD-quoted spot FX through IDEALPRO | 17:15–17:30 Sunday through Thursday |
-| MES, MNQ, MGC, MCL, ZN | Dated micro index, gold, oil and Treasury futures | First 15 minutes of the CME session, usually from 18:00 the evening before |
-
-Futures use continuous history and require a matching dated front contract for the order. The bot skips a contract near expiry or when its multiplier, tick, price or contract identity cannot be verified. No automatic rolls or delivery management. Monitor expiry and first notice dates yourself.
-
-Bond exposure uses funds and Treasury futures. There is no individual cash-bond order path. IBKR's bracket product list does not include bonds. Direct physical commodities, non-USD settlement, options and crypto are outside this version. API history, live quotes, simulated order support and trading permissions can vary by symbol and account.
-
-To edit the watchlist, copy `atlas/universe.toml` to `universe.local.toml`, edit it and supply `--watchlist universe.local.toml`. Only add US stocks or ETFs that fit the existing session and tick assumptions. Futures and FX need explicit specifications in `atlas/markets.py`.
-
-## Reports and offline replay
-
-Each run writes `reports/latest.html`, `reports/latest.json` and `reports/trades.csv`. The ledger separates independent rule tests from the ML selector. Use `--out reports/run-01` to keep a separate run. All files stay local. Keep private output under `reports/`.
-
-To replay your own licensed daily data, put one file per ticker in `data/`, for example `data/SPY.csv`. Use columns `date,open,high,low,close` in chronological order. The date must be the YYYY-MM-DD **session closing date**. Use regular hours for stocks, FX midpoint and a consistent rolled series for futures. Supply at least five years, preferably six. A replay with a short warm-up discloses the lost bars. Replay never connects to IBKR.
-
-```powershell
-.\.venv\Scripts\python.exe -m atlas replay data --symbols SPY,TLT --as-of 2026-12-28 --open
-```
-
-## Operating limits
-
-- Use localhost and the two default paper ports. Orders require one distinct account with `DU` or `DUR` followed by 4–12 digits, and an exact match to the ID you enter locally. Check the TWS paper banner independently. Ports and naming conventions alone cannot certify an external server.
-- Default planned stop risk plus modeled cost is at most 0.25% of USD equity or $500, whichever is smaller. Gross exposure is capped at equity or $150,000. Minimum lot sizes can block orders.
-- The runner requires a flat, dedicated account. It checks positions, non-USD cash, existing orders and prior Atlas executions. Do not mix it with manual orders or a second trading application.
-- One local reservation per **session date** spans all markets. A Sunday-evening FX attempt can consume Monday's slot. Data errors or risk vetoes can leave a session empty.
-- The parent limit expires after 75 seconds. Both exits are GTC. The runner watches the initial fill or expiry, then returns control to TWS. Later changes, partial fills, broker restarts and contract expiry require supervision. There is no automatic liquidation or position repair.
-- `--loop` checks opening windows while your computer is awake. It makes one pass per window. It does not keep a machine online, bypass login or recover a missed session.
-
-See the [paper checklist and troubleshooting guide](docs/operations.md). The [contributing guide](CONTRIBUTING.md) explains offline tests. This project is independent of Interactive Brokers and distributed under the [MIT license](LICENSE).
+Atlas Paper is independent of Interactive Brokers.
