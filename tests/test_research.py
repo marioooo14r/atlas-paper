@@ -8,7 +8,7 @@ import pytest
 from atlas.cli import main
 from atlas.markets import NY, Blocked, clock, instrument, universe, window
 from atlas.report import write_reports
-from atlas.research import Rule, Stats, Trade, fit, gates, research, simulate, stats
+from atlas.research import Calibration, Rule, Stats, Trade, fit, gates, research, simulate, stats
 from atlas.strategies import NAMES, compute
 
 END = date(2026, 12, 28)
@@ -137,7 +137,7 @@ def test_ev_arithmetic_cost_stress_and_drawdown():
 
 def test_vetoes_even_with_positive_model():
     good = Stats(45, 0.2, 0.1)
-    row = Rule("x", good, good, -1, good, 0.5, True)
+    row = Rule("x", good, good, -1, good, 0.5, True, Calibration(45, 0.6, 2, 1, 0.04, 0.03, 8))
     assert not gates(row, good)
     assert gates(row, Stats(13, 0.10, 0.08))
     assert gates(row, Stats(30, 0.01, -0.01))

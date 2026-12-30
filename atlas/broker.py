@@ -22,6 +22,7 @@ class Study:
     session: Clock
     details: ContractDetails
     opening: float | None
+    completed: pd.DataFrame | None = None
 
 
 def resolve(ib: IB, ins: Instrument) -> tuple[Instrument, ContractDetails]:
@@ -49,7 +50,9 @@ def resolve(ib: IB, ins: Instrument) -> tuple[Instrument, ContractDetails]:
     return ins, detail
 
 
-def future_delivery(ib: IB, ins: Instrument, continuous: Contract, day: date) -> ContractDetails:
+def future_delivery(
+    ib: IB, ins: Instrument, continuous: Contract, day: date, journal=None
+) -> ContractDetails:
     """Match the exact front series. Never send an order on a continuous future."""
     chain = ib.reqContractDetails(Future(ins.symbol, exchange=ins.exchange, currency="USD"))
     matches = [
@@ -67,12 +70,51 @@ def future_delivery(ib: IB, ins: Instrument, continuous: Contract, day: date) ->
     d = matches[0]
     c = d.contract
     expiry = d.realExpirationDate or c.lastTradeDateOrContractMonth
-    if not expiry or len(expiry) != 8 or not expiry.isdigit():
-        raise Blocked("Need an exact futures expiry")
-    if (datetime.strptime(expiry, "%Y%m%d").date() - day).days < ins.min_days:
-        raise Blocked("Front contract is inside the expiry buffer. No automatic rolls.")
-    if float(c.multiplier or 0) != ins.multiplier or float(d.minTick or 0) != ins.tick:
-        raise Blocked("Unexpected futures tick or point value")
+    notice = ins.settings.first_notice.get(f"{ins.symbol}:{c.conId}")
+    days = max(ins.min_days, ins.settings.roll_days[ins.symbol])
+
+    def log(status):
+        if journal:
+            journal.mapping(
+                day,
+                ins.symbol,
+                continuous.conId,
+                c.conId,
+                c.localSymbol or c.symbol,
+                expiry,
+                notice,
+                days,
+                status,
+            )
+
+    def exact(value):
+        if not value or len(value) != 8 or not value.isdigit():
+            raise Blocked("Need an exact futures expiry")
+        try:
+            return datetime.strptime(value, "%Y%m%d").date()
+        except ValueError as exc:
+            raise Blocked("Invalid futures date") from exc
+
+    try:
+        last = exact(expiry)
+        if c.lastTradeDateOrContractMonth and len(c.lastTradeDateOrContractMonth) != 6:
+            last = min(last, exact(c.lastTradeDateOrContractMonth))
+        if not notice and ins.symbol not in {"MES", "MNQ", "MCL"}:
+            raise Blocked("Missing verified first notice date for this dated contract")
+        if notice:
+            first = date.fromisoformat(notice)
+            if first > exact(expiry):
+                raise Blocked("First notice date follows expiry")
+            last = min(last, first)
+        left = (last - day).days
+        if left <= days:
+            raise Blocked(f"Futures roll guard: {left} days to first notice or expiry <= {days}")
+        if float(c.multiplier or 0) != ins.multiplier or float(d.minTick or 0) != ins.tick:
+            raise Blocked("Unexpected futures tick or point value")
+    except (ValueError, TypeError) as exc:
+        log(str(exc))
+        raise Blocked(str(exc)) from exc
+    log(f"Verified until buffer before {last}")
     return d
 
 
@@ -153,11 +195,15 @@ def read_quote(ib: IB, contract: Contract, opening: float) -> Quote:
         ib.cancelMktData(contract)
 
 
+class Occupied(Blocked):
+    """Open orders or exposure prevent another parent."""
+
+
 def flat_nav(ib: IB, account: str) -> float:
     if ib.reqAllOpenOrders():
-        raise Blocked("An order already exists. Review the paper account in TWS.")
+        raise Occupied("An order already exists. Review the paper account in TWS.")
     if any(p.position is None or float(p.position) != 0 for p in ib.reqPositions()):
-        raise Blocked("Paper account is not flat")
+        raise Occupied("Paper account is not flat")
     values = ib.accountValues(account)
     nav = [
         v for v in values if v.tag == "NetLiquidation" and v.currency == "USD" and not v.modelCode
@@ -171,8 +217,13 @@ def flat_nav(ib: IB, account: str) -> float:
         if v.currency not in ("USD", "BASE") and (
             not math.isfinite(float(v.value)) or abs(float(v.value)) > 1
         ):
-            raise Blocked("A foreign cash balance is already present")
+            raise Occupied("A foreign cash balance is already present")
     return float(nav[0].value)
+
+
+def reference(day, contract):
+    # There is only one daily winner per contract. The three legs share its identity.
+    return f"ATLAS-{day:%Y%m%d}-{contract.conId}"
 
 
 def bracket(ib: IB, contract: Contract, p: Plan, account: str, now: datetime, day: date):
@@ -183,7 +234,7 @@ def bracket(ib: IB, contract: Contract, p: Plan, account: str, now: datetime, da
         p.target,
         p.stop,
         account=account,
-        orderRef=f"ATLAS-{day:%Y%m%d}-{contract.conId}",
+        orderRef=reference(day, contract),
         outsideRth=contract.secType != "STK",
     )
     orders.parent.tif = "GTD"
@@ -259,6 +310,8 @@ class Broker:
         self.port = port
         self.expected = account
         self.ib = IB()
+        self._ledger = None
+        self._fault = False
         self.ib.RequestTimeout = 65
         self.ib.RaiseRequestErrors = True
 
@@ -305,6 +358,44 @@ class Broker:
             raise Blocked("Broker clock differs from local time by over five seconds")
         return now
 
+    def _on_fill(self, trade, fill, report=None):
+        try:
+            self._ledger.fill(fill, self.expected)
+        except Exception:
+            self._fault = True
+            self._ledger.lock("Execution logging failed. Reconcile TWS before resuming.")
+
+    def sync(self, journal):
+        """Use both live callbacks and replay. Historical commissions update Fill in place."""
+        account = self.verify()
+        if self._ledger is None:
+            self._ledger = journal
+            self.ib.execDetailsEvent.connect(self._on_fill)
+            self.ib.commissionReportEvent.connect(self._on_fill)
+        self._ledger = journal
+        fills = self.ib.reqExecutions()
+        if fills:
+            self.ib.sleep(0.25)
+        refs = []
+        for fill in fills:
+            e = fill.execution
+            ref = e.orderRef or ""
+            if ref.startswith("ATLAS-"):
+                if getattr(e, "acctNumber", None) != account:
+                    raise Blocked("Execution account mismatch")
+                journal.fill(fill, account)
+                refs.append(ref)
+        if self._fault:
+            raise Blocked("Execution log unavailable. Check TWS.")
+        return refs
+
+    def _capture(self, trades, journal):
+        for trade in trades:
+            for fill in getattr(trade, "fills", ()):
+                journal.fill(fill, self.expected)
+        if self._fault:
+            raise Blocked("Execution log unavailable. Check TWS.")
+
     def study(self, item: Instrument) -> Study:
         if self.expected is None:
             self.check_connection()
@@ -316,7 +407,7 @@ class Broker:
         w = window(raw, c.closed, ins.sec)
         if self.expected is not None and w.start < 200:
             raise Blocked("Insufficient pre-window history for a complete five-year test")
-        return Study(research(w, ins), c, details, opening_price(raw, c.session))
+        return Study(research(w, ins), c, details, opening_price(raw, c.session), w.frame)
 
     def submit(self, s: Study, journal: Journal, report) -> str:
         """One guarded order group. Never retry after beginning a submission."""
@@ -333,10 +424,10 @@ class Broker:
             or r.dates[-1] != s.session.closed.isoformat()
         ):
             raise Blocked("No validated decision in the current entry window")
-        journal.check(day)
+        version = journal.check(day, ins.symbol)
         opening = s.opening
         if ins.sec == "FUT":
-            d = future_delivery(self.ib, ins, d.contract, day)
+            d = future_delivery(self.ib, ins, d.contract, day, journal)
             front = get_bars(self.ib, ins, d.contract, "10 D")
             prior = front.loc[front.date == s.session.closed, "close"]
             if (
@@ -349,12 +440,12 @@ class Broker:
         if not opening:
             raise Blocked("Current session opening print is unavailable")
         check_contract(d, ins, now)
+        refs = self.sync(journal)
         nav = flat_nav(self.ib, account)
-        if any(
-            (f.execution.orderRef or "").startswith(f"ATLAS-{day:%Y%m%d}-")
-            for f in self.ib.reqExecutions()
-        ):
-            raise Blocked("Broker already shows an Atlas execution for this session")
+        ref = reference(day, d.contract)
+        if ref in refs:
+            raise Blocked("Broker already shows the same Atlas setup")
+        journal.reconcile_flat(day, refs)
         q = read_quote(self.ib, d.contract, opening)
         now = self.now()
         p = plan(r, q, nav, now)
@@ -374,18 +465,37 @@ class Broker:
         now = self.now()
         if not s.session.accepts(now) or (now - q.received).total_seconds() > 5:
             raise Blocked("Quote or opening window expired before routing")
+        deadline = time.monotonic() + min(
+            5 - (now - q.received).total_seconds(),
+            (s.session.opening + timedelta(minutes=15) - now).total_seconds(),
+        )
         self.verify()
-        journal.reserve(day, ins.symbol)
+        journal.reserve(
+            day,
+            ins.symbol,
+            version=version,
+            ref=ref,
+            p=p,
+            q=q,
+            signal=r.close,
+            nav=nav,
+            stamp=now.isoformat(),
+            deadline=deadline,
+        )
         trades = []
         try:
             for order in orders:
+                if time.monotonic() >= deadline:
+                    raise Blocked("Quote or window expired before transmission")
                 if self.verify() != order.account or journal.halt.exists():
                     raise Blocked("Paper guard changed during submission")
                 trades.append(self.ib.placeOrder(d.contract, order))
             status = acknowledge(self.ib, trades)
             print(f"Bracket status  {status}. Watching entry until fill or expiry.", flush=True)
             status = monitor_parent(self.ib, trades)
-            journal.record(day, status)
+            self.ib.sleep(0.25)
+            self._capture(trades, journal)
+            journal.record(day, status, ins.symbol)
             return status
         except BaseException as exc:
             # Do not cancel exits for a filled/partially filled parent or touch unrelated orders.
@@ -400,5 +510,8 @@ class Broker:
                         logging.exception(
                             "Parent cancellation unconfirmed. Inspect TWS immediately."
                         )
-            journal.record(day, "review required")
+            try:
+                self._capture(trades, journal)
+            finally:
+                journal.record(day, "review required", ins.symbol)
             raise Blocked(f"HALT. Inspect all three legs and any fills in TWS now. {exc}") from exc

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "atlas-paper"
-version = "0.1.0"
+version = "2.0.0"
 description = "Daily multi-asset strategy research and guarded IBKR paper orders"
 requires-python = ">=3.11,<3.14"
 license = "MIT"
@@ -28,7 +28,7 @@ atlas-paper = "atlas.cli:main"
 packages = ["atlas"]
 
 [tool.setuptools.package-data]
-atlas = ["*.toml", "*.css"]
+atlas = ["*.toml", "*.css", "costs.json", "sample.csv"]
 
 [tool.ruff]
 line-length = 100

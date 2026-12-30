@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import re
 import tomllib
-from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, time, timedelta
 from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -14,6 +14,9 @@ import exchange_calendars as xc
 import numpy as np
 import pandas as pd
 
+from .config import DEFAULT, Settings
+
+RO = ZoneInfo("Europe/Bucharest")
 NY = ZoneInfo("America/New_York")
 FUTURES = {
     # IB symbol: exchange, dollars per point, tick, minimum calendar days left
@@ -49,19 +52,35 @@ class Instrument:
     min_days: int = 0
     minimum: int = 1
     step: int = 1
-    bps: float = 8.0  # combined round trip spread, slippage and fee estimate
-    fixed: float = 0.0  # additional dollars per unit, round trip
-    floor: float = 2.0  # minimum dollars for the entire round trip
+    settings: Settings = field(default=DEFAULT, repr=False)
+
+    @property
+    def costs(self):
+        return self.settings.assets[
+            "etfs" if self.group in {"bonds", "commodities"} else self.group
+        ]
+
+    @property
+    def bps(self):
+        return self.costs.bps
+
+    @property
+    def fixed(self):
+        return self.costs.fixed(self.tick, self.multiplier)
+
+    @property
+    def floor(self):
+        return self.costs.ticket_floor_usd
 
     @property
     def label(self) -> str:
         return LABELS[self.group]
 
-    def unit_cost(self, price: float) -> float:
-        return price * self.multiplier * self.bps / 10_000 + self.fixed
+    def unit_cost(self, price: float, nights=0, spread=0.0) -> float:
+        return self.costs.unit(price, self.tick, self.multiplier, nights, spread)
 
 
-def instrument(symbol: str, group: str) -> Instrument:
+def instrument(symbol: str, group: str, settings=DEFAULT) -> Instrument:
     if group == "futures" and symbol in FUTURES:
         venue, mult, tick, days = FUTURES[symbol]
         return Instrument(
@@ -72,9 +91,7 @@ def instrument(symbol: str, group: str) -> Instrument:
             mult,
             tick,
             days,
-            bps=1.0,
-            fixed=5.0 + 2 * mult * tick,
-            floor=0,
+            settings=settings,
         )
     if group == "fx" and symbol in FX_MIN:
         return Instrument(
@@ -85,17 +102,20 @@ def instrument(symbol: str, group: str) -> Instrument:
             tick=0.00005,
             minimum=FX_MIN[symbol],
             step=1000,
-            bps=3.0,
-            floor=4,
+            settings=settings,
         )
+    if re.fullmatch(r"D?UR?[0-9]+", symbol):
+        raise Blocked("Account-like ticker rejected")
     if group in {"stocks", "etfs", "bonds", "commodities"} and re.fullmatch(
         r"[A-Z][A-Z0-9. ]{0,8}", symbol
     ):
-        return Instrument(symbol, group, bps=10.0 if group == "stocks" else 8.0)
+        return Instrument(symbol, group, settings=settings)
     raise Blocked(f"Unsupported instrument {symbol!r} in {group}")
 
 
-def universe(path: Path | None = None, symbols: str | None = None) -> list[Instrument]:
+def universe(
+    path: Path | None = None, symbols: str | None = None, settings=DEFAULT
+) -> list[Instrument]:
     src = path if path else Path(__file__).with_name("universe.toml")
     items = {}
     for group, names in tomllib.loads(src.read_text(encoding="utf-8-sig")).items():
@@ -104,7 +124,7 @@ def universe(path: Path | None = None, symbols: str | None = None) -> list[Instr
         for name in names:
             if name in items:
                 raise Blocked(f"Duplicate ticker {name}")
-            items[name] = instrument(name, group)
+            items[name] = instrument(name, group, settings)
     chosen = (
         list(dict.fromkeys(t.strip().upper() for t in symbols.split(",")))
         if symbols
@@ -137,6 +157,7 @@ def schedule(sec: str, day: date):
                 datetime.combine(d.date(), time(17), NY),
             )
             for d in days
+            if (d.month, d.day) not in {(1, 1), (12, 25)}
         ]
     cal = xc.get_calendar("XNYS" if sec == "STK" else "CMES")
     sl = cal.schedule.loc[str(day - timedelta(days=12)) : str(day + timedelta(days=12))]
@@ -211,3 +232,42 @@ def window(raw: pd.DataFrame, asof: date, sec: str) -> Window:
     if df.close.pct_change().abs().max() > 0.45:
         raise Blocked("Potential split, roll discontinuity or extreme move. Review history.")
     return Window(df, i, j, adjusted)
+
+
+MARKETS = {"STK": "Stocks / ETFs", "CASH": "FX", "FUT": "Futures"}
+
+
+def next_window(secs, now, seen=()):
+    """Search openings, independently of the clock used to select completed bars."""
+    if now.tzinfo is None:
+        raise Blocked("Expected a time zone")
+    local = now.astimezone(NY)
+    choices = [
+        (opening, sec, day)
+        for sec in set(secs)
+        for day, opening, _ in schedule(sec, local.date())
+        if (sec, day) not in seen and now < opening + timedelta(minutes=15)
+    ]
+    if not choices:
+        raise Blocked("No eligible window on calendar")
+    return min(choices)
+
+
+def countdown(slot, now):
+    opening, sec, day = slot
+    remaining = max(
+        0,
+        int((opening.astimezone(UTC) - now.astimezone(UTC)).total_seconds()),
+    )
+    hours, seconds = divmod(remaining, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    action = "WAITING" if opening > now else "SCANNING"
+
+    def span(zone):
+        t = opening.astimezone(zone)
+        return f"{t:%Y-%m-%d %H:%M}-{t + timedelta(minutes=15):%H:%M %Z}"
+
+    return (
+        f"{action}  {hours:02}:{minutes:02}:{seconds:02}  {MARKETS[sec]}  "
+        f"Bucharest {span(RO)}  |  New York {span(NY)}  |  session {day}"
+    )

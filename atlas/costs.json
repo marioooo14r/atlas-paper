@@ -1,0 +1,23 @@
+{
+  "assets": {
+    "stocks": {"commission_bps": 2, "commission_usd": 0, "ticket_floor_usd": 2, "spread_bps": 4, "slippage_bps": 4, "slippage_ticks": 0, "financing_bps_per_night": 0.3, "roll_usd_per_night": 0},
+    "etfs": {"commission_bps": 2, "commission_usd": 0, "ticket_floor_usd": 2, "spread_bps": 3, "slippage_bps": 3, "slippage_ticks": 0, "financing_bps_per_night": 0.3, "roll_usd_per_night": 0},
+    "fx": {"commission_bps": 0.6, "commission_usd": 0, "ticket_floor_usd": 4, "spread_bps": 1.4, "slippage_bps": 1, "slippage_ticks": 0, "financing_bps_per_night": 0.5, "roll_usd_per_night": 0},
+    "futures": {"commission_bps": 0, "commission_usd": 5, "ticket_floor_usd": 0, "spread_bps": 1, "slippage_bps": 0, "slippage_ticks": 2, "financing_bps_per_night": 0, "roll_usd_per_night": 0.1}
+  },
+  "attempt_limit": 50,
+  "shadow_bars": 10,
+  "min_train": 20,
+  "min_calibration": 8,
+  "stability_weight": 0.2,
+  "safety_margin": 0.03,
+  "cluster_fraction": 0.0025,
+  "clusters": {
+    "us_equity": ["SPY", "QQQ", "IWM", "XLF", "XLK", "MES", "MNQ", "ES", "NQ", "AAPL", "MSFT", "AMZN", "GOOGL", "NVDA"],
+    "rates": ["TLT", "IEF", "SHY", "LQD", "ZN"],
+    "commodities": ["GLD", "SLV", "DBC", "MGC", "MCL"],
+    "usd_fx": ["EURUSD", "GBPUSD", "AUDUSD", "NZDUSD"]
+  },
+  "roll_days": {"MES": 14, "MNQ": 14, "MGC": 35, "MCL": 10, "ZN": 35},
+  "first_notice": {}
+}

@@ -33,3 +33,19 @@ td:first-child,th:first-child{text-align:left}th{font-weight:500;color:var(--mut
 summary,.labels{grid-template-columns:30% 48% 22%;font-size:11px;padding:12px}
 section{padding:12px}.ticker b{font-size:13px}.kpis{display:grid;grid-template-columns:1fr 1fr;font-size:11px}
 .kicker{font-size:11px;margin-top:24px}header{font-size:10px}.logo{font-size:14px}small{font-size:10px}}
+.dashboard{margin:0 0 36px}
+.dashboard .rail{display:flex;flex-flow:row wrap;gap:14px 40px;padding:14px 18px;background:#131e2a;border-top:2px solid var(--orange);margin-bottom:20px}
+.rail b{font:600 16px/1.8 Consolas,monospace}
+.rail div:first-child{margin-right:auto;color:var(--orange)}
+h2{font-size:20px;margin:26px 0 12px;letter-spacing:-.02em}
+h2 small{display:inline;margin-left:10px;font-weight:400;letter-spacing:1px}
+.dashboard .scroll{max-height:380px;margin:8px 0 16px;background:var(--panel)}
+.dashboard th{position:sticky;top:0;background:#1a2939;text-align:left}
+.dashboard td{text-align:left;vertical-align:top}
+.audit summary{display:block;color:var(--green)}
+.audit summary::before{content:"+  "}
+.audit[open] summary::before{content:"−  "}
+.audit section{padding:0 10px}
+.audit td:nth-child(4){white-space:normal;min-width:255px;max-width:500px;overflow-wrap:anywhere}
+.audit td:nth-child(3){color:var(--orange)}
+.micro{margin:12px 0 0;line-height:1.6;color:var(--muted)}

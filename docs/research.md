@@ -44,29 +44,43 @@ The table describes the long side. The short side mirrors it using declining tre
 
 On each study, a new 96-tree Extra Trees regressor is trained independently for that instrument. Inputs include strategy identity, side, normalized trend distances, momentum, volatility, RSI, ADX and closing range location. The label is the rule's realized return after costs in R. Observations from one signal date share total weight one. The model requires at least 250 closed training examples across rules and 100 distinct signal dates. Tree depth is capped at 7, each leaf needs 18 observations, and the random seed is 41.
 
-Only exits strictly before the final two years enter training. The frozen model ranks active signals during the test without seeing future outcomes. A rule needs 20 completed training trades and positive training EV. A model forecast below +0.05 R results in abstention. The highest eligible forecast wins.
+Only exits strictly before the split enter training. Divide training into chronological thirds by signal date. A rule needs at least `min_train` closed trades (default and floor 20), three in each third, positive overall net EV and two positive thirds. Subtract `stability_weight` (default 0.20) times the population standard deviation of the three net means from the net model forecast for ranking. Reject a rank below +0.05 R. Use the adjusted score to prioritize candidates but never present the penalty as a fee or expected cash loss.
 
-After the test, additional checks apply to the **current** candidate.
+The frozen model selects one rule per symbol. Each rule's independent holdout path starts flat, as does the selector's. The report shows the unfiltered policy path, before current eligibility and dispatch checks. The current rule needs at least 10 test trades, the selector needs 20, and both must have positive EV at twice baseline costs. The direction must have at least five test observations and positive net EV. A worse-ranked rule cannot take the winner's place after a veto.
 
-- At least 20 closed selector trades and 10 closed candidate-rule trades in the holdout. Both means must remain positive at twice the baseline modeled costs.
-- At least 5 closed trades on the proposed side of that rule and a positive same-side mean.
-- Positive forecast and same-side dollar EV after applying additional ticket cost or spread adjustments at the proposed size.
+### Probability and expectancy
 
-The holdout estimates the frozen selector before these retrospective checks. Using the same holdout for current acceptance means its results cannot independently validate the final filtered system. Repeated daily studies have overlapping samples. The path does not model cross-instrument competition for a daily order slot. Reserve untouched data or evaluate future paper fills before drawing conclusions.
+Within the final two years, pool only resolved holdout trades for the same instrument, rule and side. Count gross wins before cost. The estimated probability is the Laplace-smoothed frequency `(wins + 1) / (n + 2)`. Require at least `min_calibration` (8 by default, minimum 5) and both wins and non-wins. This estimates a group frequency, not an individualized probability for each model score.
+
+Use W = mean positive gross R, L = absolute mean non-positive gross R, c = mean modeled round-trip cost in R. Require the strict inequality
+
+```text
+p(win) > (L + c) / (W + L) + safety_margin
+```
+
+The default margin is 0.03, or three percentage points. At sizing, use the larger of historical c and estimated ticket cost divided by dollar stop risk. Each cost enters the inequality once. The historical EV and ML labels already include costs. For sized EV only subtract incremental friction above the baseline (above historical average cost R for same-side EV, above modeled unit cost for the forecast).
+
+The walk-forward Brier audit recalculates the probability before each holdout rule trade using only prior exits available at that signal close. Average squared differences from the subsequent binary gross outcome. Smaller values indicate lower prediction error. Pooling both sides for this diagnostic follows separate side calibrations. Missing samples appear as a dash. The price-only benchmark runs from the first tradable holdout open to the last completed close. Its percentage and a cumulative R curve have different denominators.
 
 ### Costs and sizing
 
-| Product | Historical round-trip model | Paper sizing adjustment |
-| --- | --- | --- |
-| US stock | 10 bp of entry notional | At least $2 per order pair |
-| ETF | 8 bp | At least $2 per order pair |
-| USD-quoted FX | 3 bp | At least $4 per order pair |
-| Future | 1 bp plus $5 and two ticks per contract | Verify tick and contract point value |
+Edit a private copy of [costs.json](../atlas/costs.json). All friction figures are illustrative round trips. Commission, spread and slippage in basis points multiply entry notional divided by 10,000. Add any USD per unit and ticks multiplied by tick size and point value. Each extra held session adds one financing charge in bp plus a roll allowance in USD per unit. An overnight bar is a proxy, so weekends do not multiply this charge.
 
-These are explicit scenarios, not a quotation of broker fees. Spread is included in the baseline assumption. The sizing check raises the modeled cost when the current spread or ticket floor is higher. The extra cost is subtracted from the forecast and same-side historical estimates after multiplying each by dollar stop risk.
+| Class | Commission | Spread | Slippage | Financing or roll per extra bar | Minimum ticket pair |
+| --- | --- | --- | --- | --- | --- |
+| Stocks | 2 bp | 4 bp | 4 bp | 0.3 bp | $2 |
+| ETFs including bond and commodity funds | 2 bp | 3 bp | 3 bp | 0.3 bp | $2 |
+| FX | 0.6 bp | 1.4 bp | 1 bp | 0.5 bp | $4 |
+| Futures | $5 per contract | 1 bp | 2 ticks | $0.10 per contract | $0 |
 
-Drawdown is the largest drop from a previous peak of cumulative realized R. Trade count, mean win, mean non-win, win rate, sample standard error and double-cost EV appear in the JSON report. Standard error is descriptive and assumes independence that real trades may lack. Neither positive sample EV nor a pass is a statistical guarantee.
+Historical costs are per unit. Size-dependent minimum ticket costs apply to the **total** modeled order pair at dispatch. Estimate holding time from the closed same-side trades. Replace the modeled spread only when the observed width is larger. Do not add a second full spread. Modeled size includes stop distance and estimated cost, subject to lot rules, 0.25% of USD equity, $500 planned risk and the lower of equity or $150,000 in gross notional. Gaps can exceed that budget.
 
-### Known sources of bias
+`clusters` defines disjoint correlation groups. Unlisted products share one fallback group. The `cluster_fraction` default of 0.0025 limits absolute risk across a group, including pending parents. Opposite directions never offset each other. The flat-account and unresolved-order blocks take precedence even with spare cluster capacity. This is a conservative static grouping, not a correlation estimator.
 
-The universe uses currently selected symbols. The backtest has no historical constituent membership, borrow availability, short fees, dividend transfers, cash interest, margin liquidation, FX carry or detailed futures roll accounting. Daily prices cannot establish intraday ordering or model a limit queue. Continuous futures may be revised, and settlements may arrive late. Unfinished trades can bias both directions. The selector is a baseline for testing and revision.
+### Forward shadows and limitations
+
+Record active paper setups at the decision, including alternatives and vetoes. Freeze direction, stop distance, costs, and `shadow_bars` (default 10, allowed 1–252). The comparison starts at the first whole scheduled session after observation for **both** skipped and taken setups. This excludes the already-started decision bar. Apply the same gap and stop-first rules, then mark the remaining trade at the Nth completed close. Only later studies of that symbol can advance a shadow. Missing expected dates stay pending. Completed values never get rewritten. Shadows use per-unit cost assumptions without account sizing. They do not measure actual P&L.
+
+The approximately 59 KB `atlas/sample.csv` uses a generated return path with NumPy seed 451 on 2019–2024 US trading dates. The demo observes two dates in a temporary journal and resolves only outcomes known by the second date. No broker-derived prices, identifiers or fills are included.
+
+The current universe and repeated selection among 20 rules introduce selection risk. Reusing the last two years for calibration and acceptance makes those years development data for the final filtered system. Reserve untouched dates or use forward observations to evaluate it. Unresolved trades, overlapping decisions and revised continuous histories can introduce bias. Borrow, dividends, exact financing, roll mechanics and queue priority are outside the model. Standard errors are descriptive and cannot establish independence.
