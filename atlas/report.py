@@ -4,19 +4,16 @@ from __future__ import annotations
 
 import csv
 import json
-import re
 from dataclasses import asdict
 from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
 
+from .dashboard import panel
+from .journal import clean as clean
 from .research import NAMES
 
 SIDE = {0: "—", 1: "Long", -1: "Short"}
-
-
-def clean(message: str) -> str:
-    return re.sub(r"(?i)(?<![a-z0-9])D?UR?[0-9]+", "[account]", message)
 
 
 def number(n, sign=True):
@@ -43,10 +40,18 @@ def overview(r):
         close=r.close,
         atr=r.atr,
         ml_test=asdict(r.policy),
+        buy_hold_price_return=r.benchmark,
         candidate=r.candidate.name if r.candidate else None,
         research_pass=r.approved,
         reasons=r.reasons,
-        rules=[asdict(x) for x in r.rules],
+        rules=[
+            {
+                **asdict(x),
+                "rank_r": x.score,
+                "required_probability": x.calibration.threshold() if x.calibration else None,
+            }
+            for x in r.rules
+        ],
     )
 
 
@@ -94,7 +99,7 @@ def section(r, opened):
         key=lambda x: (
             x is r.candidate,
             x.side != 0,
-            x.forecast if x.forecast is not None else -999,
+            x.score if x.score is not None else -999,
         ),
         reverse=True,
     )
@@ -102,9 +107,11 @@ def section(r, opened):
     for row in ordered:
         tag = ' class="focus"' if row is r.candidate else ""
         rows.append(f"""<tr{tag}><td>{escape(row.name)}</td><td>{SIDE[row.side]}</td>
-        <td>{heat(row.forecast)}</td><td>{row.train.n}</td><td>{heat(row.train.ev)}</td>
+        <td>{heat(row.forecast)}</td><td>{number(row.penalty, False)}</td><td>{heat(row.score)}</td>
+        <td>{row.train.n}</td><td>{heat(row.train.ev)}</td>
         <td>{row.test.n}</td><td>{heat(row.test.ev)}</td><td>{heat(row.test.stress)}</td>
-        <td>{heat(row.same_side.ev)}</td></tr>""")
+        <td>{heat(row.same_side.ev)}</td>
+        <td>{row.audit_n}</td><td>{number(row.brier, False)}</td></tr>""")
     candidate = r.candidate
     choice = f"{SIDE[candidate.side]} · {candidate.name}" if candidate else "No qualifying signal"
     panel = ""
@@ -112,6 +119,11 @@ def section(r, opened):
         side = candidate.same_side
         panel = f"""<p>Forecast for $100 of stop risk <strong>{candidate.forecast * 100:+.2f} USD</strong>.
         Same-side test EV {heat(side.ev)} R over {side.n} trades. This is a risk illustration.</p>"""
+        cal = candidate.calibration
+        if cal:
+            panel += f"""<p>Same-side calibration · {cal.n} trades. Gross win probability
+            {number(cal.probability, False)} must exceed {number(cal.threshold(), False)} including margin.
+            W {number(cal.win_r, False)} R · L {number(cal.loss_r, False)} R · cost {number(cal.cost_r, False)} R.</p>"""
     reason = (
         " · ".join(map(escape, r.reasons))
         or "Research passed. Account, quote and size checks still apply."
@@ -130,15 +142,17 @@ def section(r, opened):
         Descriptive standard error {number(p.se, False)} R.</p></div>
         {curve(r)}</div>
         <div class="scroll"><table><thead><tr><th>Rule</th><th>Signal</th><th>Model R</th>
-        <th>Fit n</th><th>Fit EV</th><th>Test n</th><th>Test EV</th><th>2× cost</th><th>Side EV</th>
+        <th>Fit n</th><th>Fit EV</th><th>Test n</th><th>Test EV</th><th>2× cost</th><th>Side EV</th><th>Audit n</th><th>Brier</th>
         </tr></thead><tbody>{"".join(rows)}</tbody></table></div>
+        <p class="micro">Holdout buy &amp; hold price change {number(100 * r.benchmark if r.benchmark is not None else None)}%.
+        Price change and strategy R use different units. Brier is the walk-forward probability error (lower is better).</p>
         <p class="note">{r.start} prior seed bars · {r.warmup} warm-up bars inside the window ·
         {r.adjusted} high/low ranges expanded to include the open or close · {r.unresolved} unfinished
         trades omitted across all rule paths and the selector. Modeled round trip {ins.bps:g} bp
-        plus ${ins.fixed:g} per unit. Minimum ticket charges apply at sizing.</p></section></details>"""
+        plus ${ins.fixed:g} per unit, {ins.costs.financing_bps_per_night:g} bp and ${ins.costs.roll_usd_per_night:g} per unit per overnight bar. Ticket floors apply at sizing.</p></section></details>"""
 
 
-def render(results, errors, source, execution, stamp):
+def render(results, errors, source, execution, stamp, dashboard=None):
     css = Path(__file__).with_name("report.css").read_text(encoding="utf-8")
     ordered = sorted(results, key=lambda r: (r.approved, r.candidate is not None), reverse=True)
     sections = "".join(section(r, i == 0) for i, r in enumerate(ordered))
@@ -152,11 +166,12 @@ def render(results, errors, source, execution, stamp):
     <style>{css}</style></head>
     <body><main><header><span class="logo">◩ &nbsp; ATLAS <b>PAPER</b></span>
     <span>{escape(stamp)}</span></header>
-    <div class="kicker">{escape(source)}</div><h1>Decision report</h1>
+    <div class="kicker">{escape(clean(source))}</div><h1>Decision report</h1>
     <div class="kpis"><div><strong>{reviewed}</strong> instruments tested</div>
     <div><strong>20</strong> rules per instrument</div><div><strong>{approved}</strong> research passes</div>
-    <div><strong>{len(errors)}</strong> data or broker blocks</div></div>
+    <div><strong>{len(errors)}</strong> checks blocked</div></div>
     <pre>{escape(clean(execution))}</pre>{failed}
+    {panel(dashboard)}
     <div class="labels"><div>Instrument</div><div>Current selection</div><div class="tested">Test EV</div><div>Research</div></div>
     {sections}
     <footer><h3>Reading the report</h3>
@@ -167,26 +182,29 @@ def render(results, errors, source, execution, stamp):
     <p>1 R equals the entry-to-stop distance times size and point value, before fees.
     Test EV is mean net R per completed trade. Side EV uses only the rule's current direction.
     The forecast comes from a tree ensemble and can disagree with the test. A positive estimate can still lose money.</p>
-    <p>Daily next-open fills are approximations. The test omits dividends, borrow, interest, futures roll
-    costs and unfilled orders. A stop executes first if a bar touches both exits.
-    A full paper entry requires at least 200 extra seed bars. This report contains no live trading instructions.</p>
+    <p>Daily next-open fills are approximations. The test uses assumed carry and roll costs and omits dividends, borrow availability and unfilled orders. A stop executes first if a bar touches both exits.
+    A full paper entry requires at least 200 extra seed bars. Experimental paper research only. Not financial advice.</p>
     </footer></main></body></html>"""
 
 
-def write_reports(root: Path, results, errors, source, execution):
+def write_reports(root: Path, results, errors, source, execution, dashboard=None):
     root.mkdir(exist_ok=True, parents=True)
     stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
     data = {
         "created": stamp,
-        "source": source,
+        "dashboard": dashboard,
+        "source": clean(source),
         "execution": clean(execution),
         "instruments": [overview(r) for r in results],
         "errors": {k: clean(str(v)) for k, v in errors.items()},
     }
-    for name, body in [
+    files = [
         ("latest.json", json.dumps(data, indent=2, allow_nan=False)),
-        ("latest.html", render(results, errors, source, execution, stamp)),
-    ]:
+        ("latest.html", render(results, errors, source, execution, stamp, dashboard)),
+    ]
+    if dashboard and dashboard["state"].startswith("Paper"):
+        files.extend([(name.replace("latest", "paper"), body) for name, body in files])
+    for name, body in files:
         temp = root / (name + ".tmp")
         temp.write_text(body, encoding="utf-8")
         temp.replace(root / name)

@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import math
 import re
-import sqlite3
-from contextlib import closing
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
-from pathlib import Path
 
+from .journal import Journal as Journal
 from .markets import Blocked
 from .research import MIN_FORECAST, TARGET_R, Result, gates, risk_distance
 
@@ -130,18 +128,23 @@ def plan(result: Result, q: Quote, nav: float, now: datetime) -> Plan:
     ):
         raise Blocked("Invalid price, account, model or risk value")
     if q.halted or q.feed != 1 or not -1 <= (now - q.received).total_seconds() <= 5:
-        raise Blocked("Halted, stale, delayed or frozen quote")
+        raise Blocked(
+            f"Halted, stale, delayed or frozen quote (halted={q.halted}, feed={q.feed}, age={(now - q.received).total_seconds():.2f}s, require feed 1 and age -1 to 5s)"
+        )
     if q.ask < q.bid:
         raise Blocked("Crossed quotes")
     spread = 10000 * (q.ask - q.bid) / q.bid
-    if spread > {"STK": 8, "CASH": 2.5, "FUT": 6}[ins.sec]:
-        raise Blocked(f"Spread {spread:.2f} bp is too wide")
+    max_spread = {"STK": 8, "CASH": 2.5, "FUT": 6}[ins.sec]
+    if spread > max_spread:
+        raise Blocked(f"Spread {spread:.2f} bp exceeds {max_spread} bp")
     side = r.side
     if side not in (-1, 1):
         raise Blocked("No direction")
     price = round_tick(q.ask if side == 1 else q.bid, ins.tick, side == 1)
     if abs(price - q.opening) > 0.20 * result.atr or abs(price - result.close) > 1.5 * result.atr:
-        raise Blocked("Price moved too far from the session open or last close")
+        raise Blocked(
+            f"Distance from open {abs(price - q.opening) / result.atr:.3f} ATR (max 0.20), from close {abs(price - result.close) / result.atr:.3f} ATR (max 1.50)"
+        )
     distance = risk_distance(result.atr, ins.tick)
     if distance <= 0 or distance < 3 * ins.tick:
         raise Blocked("Stop too tight for this tick size")
@@ -153,8 +156,10 @@ def plan(result: Result, q: Quote, nav: float, now: datetime) -> Plan:
         raise Blocked("Bracket crosses zero")
     budget = min(nav * RISK_FRACTION, MAX_RISK_USD)
     per_risk = distance * ins.multiplier
-    base_cost = ins.unit_cost(price)
-    per_cost = max(base_cost, (q.ask - q.bid) * ins.multiplier + ins.fixed)
+    cal = r.calibration
+    nights = cal.nights
+    base_cost = ins.unit_cost(price, nights)
+    per_cost = ins.unit_cost(price, nights, q.ask - q.bid)
     max_units = min(
         budget / (per_risk + per_cost),
         (budget - ins.floor) / per_risk,
@@ -162,15 +167,20 @@ def plan(result: Result, q: Quote, nav: float, now: datetime) -> Plan:
     )
     qty = math.floor(max_units / ins.step) * ins.step
     if qty < ins.minimum:
-        raise Blocked("Risk budget or gross exposure cap cannot fund one minimum lot")
+        raise Blocked(
+            f"Risk budget or gross exposure cap permits {qty} units, minimum {ins.minimum}"
+        )
     cost = max(qty * per_cost, ins.floor)
     risk = qty * per_risk
     if risk + cost > budget + 1e-8:
         raise Blocked("Stop and cost exceed risk budget")
+    if veto := cal.veto(cost / risk):
+        raise Blocked(veto)
+    # Net forecasts already include historical costs. Charge only excess friction.
     extra = max(0.0, cost - qty * base_cost)
     forecast = r.forecast * risk - extra
-    empirical = r.same_side.ev * risk - extra
-    if min(forecast, empirical) <= 0:
+    empirical = r.same_side.ev * risk - max(0.0, cost - cal.cost_r * risk)
+    if not all(math.isfinite(x) and x > 0 for x in (forecast, empirical)):
         raise Blocked("Estimated dollar edge does not cover the current execution cost")
     return Plan(
         "BUY" if side == 1 else "SELL",
@@ -184,58 +194,3 @@ def plan(result: Result, q: Quote, nav: float, now: datetime) -> Plan:
         empirical,
         spread,
     )
-
-
-class Journal:
-    """A local SQLite unique constraint prevents concurrent/restarted duplicate entries."""
-
-    def __init__(self, path: Path | None = None):
-        self.home = path or Path.home() / ".atlas-paper"
-        self.home.mkdir(exist_ok=True, parents=True)
-        self.file = self.home / "sessions.sqlite3"
-        self.halt = self.home / "HALT"
-        with closing(sqlite3.connect(self.file)) as conn, conn:
-            conn.execute("""CREATE TABLE IF NOT EXISTS attempts (
-                day TEXT PRIMARY KEY, symbol TEXT, status TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP
-            )""")
-
-    def check(self, day: date):
-        if self.halt.exists():
-            raise Blocked(f"Entry lock is set at {self.halt}. Review TWS first.")
-        with closing(sqlite3.connect(self.file)) as conn:
-            row = conn.execute(
-                "SELECT symbol, status FROM attempts WHERE day=?", (day.isoformat(),)
-            ).fetchone()
-            if row:
-                raise Blocked(f"Session already reserved for {row[0]} ({row[1]}). No retry.")
-
-            unknown = conn.execute(
-                "SELECT day FROM attempts WHERE status IN ('reserved','review required') LIMIT 1"
-            ).fetchone()
-            if unknown:
-                raise Blocked(f"Unresolved submission from {unknown[0]}. Check TWS and use resume.")
-
-    def resume(self):
-        with closing(sqlite3.connect(self.file)) as conn, conn:
-            conn.execute(
-                "UPDATE attempts SET status='reviewed' WHERE status IN ('reserved','review required')"
-            )
-        self.halt.unlink(missing_ok=True)
-
-    def reserve(self, day: date, symbol: str):
-        self.check(day)
-        with closing(sqlite3.connect(self.file)) as conn, conn:
-            try:
-                conn.execute(
-                    "INSERT INTO attempts(day,symbol,status) VALUES (?,?,?)",
-                    (day.isoformat(), symbol, "reserved"),
-                )
-            except sqlite3.IntegrityError as exc:
-                raise Blocked("Another process reserved this session") from exc
-
-    def record(self, day: date, status: str):
-        with closing(sqlite3.connect(self.file)) as conn, conn:
-            conn.execute("UPDATE attempts SET status=? WHERE day=?", (status, day.isoformat()))
-
-    def lock(self, why: str):
-        self.halt.write_text(why + "\n", encoding="utf-8")
