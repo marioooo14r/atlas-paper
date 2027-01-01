@@ -8,7 +8,7 @@ import os
 import sys
 import time
 import webbrowser
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from getpass import getpass
 from pathlib import Path
 
@@ -17,11 +17,23 @@ import pandas as pd
 from .broker import Broker, Occupied, Study, flat_nav, future_delivery
 from .config import DEFAULT, load
 from .dashboard import snapshot
-from .markets import NY, Blocked, clock, countdown, next_window, universe, window
+from .markets import (
+    MARKETS,
+    NY,
+    Blocked,
+    Waiting,
+    clock,
+    countdown,
+    local_times,
+    next_window,
+    period,
+    universe,
+    window,
+)
 from .report import clean, summary, write_reports
 from .research import research
 from .risk import PAPER_ID, PAPER_PORTS, Journal
-from .shadow import advance, capture, decided, decision, rows_for, save, stage_for
+from .shadow import advance, capture, decided, decision, rows_for, save, stage_for, watches
 
 
 def parser():
@@ -37,7 +49,7 @@ def parser():
     for name, description in [
         ("demo", "Offline demo"),
         ("scan", "Read IBKR history and write a decision report. Never send orders."),
-        ("paper", "Enable guarded paper entries during the first 15 minutes of a session."),
+        ("paper", "Guarded paper entries at the opening or throughout the session."),
         ("replay", "Test local CSV files without a broker connection."),
         (
             "doctor",
@@ -67,7 +79,12 @@ def parser():
             )
         if name == "paper":
             s.add_argument(
-                "--loop", action="store_true", help="Wait for openings while this process runs"
+                "--loop", action="store_true", help="Keep watching eligible markets while running"
+            )
+            s.add_argument(
+                "--full-session",
+                action="store_true",
+                help="Allow entries during market hours. With --loop check pending setups every five minutes.",
             )
         s.add_argument("--config", type=Path, help="Local copy of costs.json")
         if name == "demo":
@@ -198,10 +215,11 @@ def wait_between(b, study, journal):
     raise Blocked("Entry window ended with prior exposure or pending orders")
 
 
-def dispatch(b, journal, candidates, args, results, errors, source):
+def dispatch(b, journal, candidates, args, results, errors, source, *, full_session=False):
     lines = []
     stop = None
     waiting = False
+    occupied = None
     for study in sorted(candidates, key=lambda s: s.result.candidate.score, reverse=True):
         result = study.result
         symbol = result.instrument.symbol
@@ -211,7 +229,12 @@ def dispatch(b, journal, candidates, args, results, errors, source):
             stage, reason = "blocked", stop
         else:
             try:
-                if waiting and args.loop:
+                if full_session:
+                    journal.check(day, symbol)
+                    if occupied:
+                        raise Occupied(occupied)
+                    flat_nav(b.ib, b.verify())
+                elif waiting and args.loop:
                     wait_between(b, study, journal)
                 waiting = False
                 status = b.submit(
@@ -220,14 +243,22 @@ def dispatch(b, journal, candidates, args, results, errors, source):
                     lambda p, local: lines.append(
                         preflight(args, results, errors, source, journal, study, p, local)
                     ),
+                    full_session=full_session,
                 )
                 stage = "unfilled" if "without fills" in status else "submitted"
                 reason = status
                 waiting = status.startswith("Filled /")
             except Exception as exc:
                 reason = message(exc)
-                stage = stage_for(reason, "risk" if isinstance(exc, Blocked) else "data / broker")
-                errors[symbol] = reason
+                if full_session and isinstance(exc, Waiting) and not journal.halt.exists():
+                    stage = "watching"
+                    if isinstance(exc, Occupied):
+                        occupied = reason
+                else:
+                    stage = stage_for(
+                        reason, "risk" if isinstance(exc, Blocked) else "data / broker"
+                    )
+                    errors[symbol] = reason
                 if journal.halt.exists() or not b.ib.isConnected() or not isinstance(exc, Blocked):
                     stop = f"Further entries blocked after {symbol}: {reason}"
         with journal.db() as db:
@@ -238,10 +269,20 @@ def dispatch(b, journal, candidates, args, results, errors, source):
                 reference = prior["ref"]
                 if prior["state"] in ("review", "reserved"):
                     stage = "unconfirmed"
-        capture(journal, result, day, datetime.now(UTC), (stage, reason, reference))
+        if full_session:
+            row = next(
+                row
+                for row in rows_for(result, day, datetime.now(UTC), (stage, reason, reference))
+                if row["rule"] == result.candidate.name
+            )
+            save(journal, row)
+        else:
+            capture(journal, result, day, datetime.now(UTC), (stage, reason, reference))
         line = f"{symbol}  {stage.upper()}  {reason}  |  {journal.counter(day)}"
         lines.append(line)
         print(line, flush=True)
+        if stage == "watching":
+            continue
         write_reports(
             args.out,
             results,
@@ -259,6 +300,7 @@ def run_connected(args, items, account=None, journal=None):
     journal = journal or Journal(settings=args.settings)
     with Broker(args.port, account) as b:
         now = b.now()
+        watches(journal, now, recover=bool(account))
         day = clock(items[0].sec, now).session
         if account:
             print(f"Paper ID matched   {now.astimezone(NY):%Y-%m-%d %H:%M:%S %Z}", flush=True)
@@ -340,6 +382,165 @@ def run_connected(args, items, account=None, journal=None):
     return finish(args, results, errors, source, execution, snapshot(journal, day, state, current))
 
 
+FULL_SOURCE = (
+    "IBKR Paper / full session · Five-year tests model next-open entries. "
+    "Later execution timing is experimental."
+)
+POLL_INTERVAL = timedelta(minutes=5)
+
+
+def full_pass(b, journal, args, items, cache, periods, now):
+    """Study each symbol once per session, then refresh only the pre-order conditions."""
+    pending = watches(journal, now)
+    active = {sec: p for sec, p in periods.items() if p.active(now)}
+    for key in list(cache):
+        sec = cache[key].result.instrument.sec
+        if sec not in active or key[0] != active[sec].day:
+            del cache[key]
+    errors, candidates = {}, []
+    for ins in items:
+        if journal.halt.exists():
+            raise Blocked("Halt active during full-session scan")
+        if ins.sec not in active:
+            continue
+        slot = active[ins.sec]
+        day, symbol = slot.day, ins.symbol
+        key = (day, symbol)
+        watch = pending.get(key)
+        if not watch and decided(journal, day, symbol):
+            continue
+        if key not in cache:
+            print(f"SCANNING  {symbol}  |  five-year daily study", flush=True)
+            try:
+                s = b.study(ins)
+                stamp = b.now()
+                if s.session.session != day or not slot.active(stamp):
+                    raise Blocked("Entry window changed during research")
+                if watch and (
+                    not s.result.approved
+                    or watch != (s.result.candidate.name, s.result.candidate.side, ins.sec)
+                ):
+                    raise Blocked("Daily setup changed since the last watch. No substitution.")
+                advance(journal, s, stamp)
+            except Exception as exc:
+                if not b.ib.isConnected() or journal.halt.exists():
+                    raise
+                reason = errors[symbol] = message(exc)
+                save(
+                    journal,
+                    decision(
+                        day,
+                        symbol,
+                        now,
+                        stage_for(reason, "data / broker"),
+                        reason,
+                        watch[0] if watch else "",
+                    ),
+                )
+                print(f"{symbol}  BLOCKED  {reason}", flush=True)
+                continue
+            cache[key] = s
+            show(s.result)
+            if not watch:
+                selection = (
+                    ("watching", "Awaiting execution checks", None) if s.result.approved else None
+                )
+                capture(journal, s.result, day, stamp, selection, cutoff=slot.cutoff)
+            b.ib.sleep(0.35)
+        if cache[key].result.approved:
+            candidates.append(cache[key])
+    results = [s.result for s in cache.values()]
+    lines = dispatch(b, journal, candidates, args, results, errors, FULL_SOURCE, full_session=True)
+    return results, errors, lines
+
+
+def next_check(periods, now, pending):
+    """A new market opening or a closing cutoff can interrupt the five-minute timer."""
+    boundaries = [t for p in periods.values() for t in (p.opening, p.cutoff) if t > now]
+    if pending:
+        boundaries.append(now + POLL_INTERVAL)
+    return min(boundaries) if boundaries else now
+
+
+def wait_for_check(b, journal, target):
+    # Use the verified broker time as the initial reference. Host and broker
+    # clocks can differ by a few seconds. Avoid a tight loop just before open.
+    until = time.monotonic() + (target - b.now()).total_seconds()
+    while True:
+        if journal.halt.exists():
+            raise Blocked("Entry lock detected. Review any existing orders and positions in TWS.")
+        b.verify()
+        seconds = until - time.monotonic()
+        if seconds <= 0:
+            return
+        print(
+            f"WAITING  {timedelta(seconds=int(seconds))} until the next check    ",
+            end="\r" if sys.stdout.isatty() else "\n",
+            flush=True,
+        )
+        b.ib.sleep(min(10, seconds))
+
+
+def full_session(args, items, journal, account):
+    """Keep receiving execution callbacks while monitoring overlapping market sessions."""
+    cache = {}
+    with Broker(args.port, account) as b:
+        print(
+            "Paper ID matched. FULL SESSION  |  daily signals, five-minute execution checks",
+            flush=True,
+        )
+        while True:
+            if journal.halt.exists():
+                raise Blocked("Entry lock detected. Review TWS.")
+            b.verify()
+            now = b.now()
+            periods = {sec: period(sec, now) for sec in sorted({i.sec for i in items})}
+            status = []
+            for p in periods.values():
+                label = "SCANNING until" if p.active(now) else "WAITING until"
+                t = p.cutoff if p.active(now) else p.opening
+                line = f"{MARKETS[p.sec]}  {label}  {local_times(t)}  |  session {p.day}"
+                status.append(line)
+                print(line + "  |  " + journal.counter(p.day), flush=True)
+            first = min(periods.values(), key=lambda p: p.opening)
+            b.sync(journal)
+            results, errors, lines = full_pass(b, journal, args, items, cache, periods, now)
+            if not journal.halt.exists() and b.ib.isConnected():
+                b.sync(journal)
+            end = b.now() if b.ib.isConnected() else datetime.now(UTC)
+            pending = watches(journal, end)
+            count = sum(key in pending for key in cache)
+            target = next_check(periods, now, count)
+            state = "Paper full session" if first.active(now) else "Waiting for opening"
+            blocked = journal.halt.exists() or not b.ib.isConnected()
+            if blocked:
+                state = "Paper blocked"
+                lines.append(
+                    "HALT active or disconnected. Check outstanding orders and positions in TWS."
+                )
+            elif count:
+                lines.append(
+                    f"WATCHING  {count} qualified daily setups. No retry after an attempt."
+                )
+            elif first.active(now):
+                lines.append("No further eligible daily setups in the current markets.")
+            if args.loop and not blocked:
+                lines.append(f"Next check  {local_times(max(end, target))}")
+            lines.append(journal.counter(first.day))
+            code = finish(
+                args,
+                results,
+                errors,
+                FULL_SOURCE,
+                "\n".join(status + lines),
+                snapshot(journal, first.day, state),
+            )
+            args.open = False
+            if not args.loop or blocked:
+                return 2 if blocked else code
+            wait_for_check(b, journal, target)
+
+
 def paper(args, items):
     journal = Journal() if args.settings is DEFAULT else Journal(settings=args.settings)
     with journal.exclusive():
@@ -360,6 +561,8 @@ def paper_exclusive(args, items, journal):
     print(
         f"Checking paper account | maximum {journal.limit} attempts per session | Ctrl+C stops new entries only"
     )
+    if getattr(args, "full_session", False):
+        return full_session(args, items, journal, account)
     if not args.loop:
         return run_connected(args, items, account, journal)
     with Broker(args.port, account) as b:

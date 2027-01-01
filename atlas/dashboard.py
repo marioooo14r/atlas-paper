@@ -44,8 +44,10 @@ def decisions(rows):
                 r["stage"],
                 r["reason"],
                 r["stamp"][:19] + " " + r["stamp"][19:],
-                num(r.get("outcome")),
-                r.get("resolution") or ("Pending" if r.get("tracked") else "—"),
+                "—" if r["stage"] == "watching" else num(r.get("outcome")),
+                "Awaiting decision"
+                if r["stage"] == "watching"
+                else (r.get("resolution") or ("Pending" if r.get("tracked") else "—")),
             ]
             for r in rows
         ],
@@ -90,6 +92,9 @@ def panel(d):
         summary = (
             f"{day}  /  {len(rows)} decisions  /  {len(entries)} attempts  /  {n} confirmed entries"
         )
+        watching = sum(r["stage"] == "watching" for r in rows)
+        if watching:
+            summary += f"  /  {watching} watching"
         if not entries:
             summary += "  /  No order sent"
         elif not n:
@@ -97,7 +102,8 @@ def panel(d):
         content += block(summary, decisions(rows), i == 0)
     content += """<h2>Shadow comparison <small>MODELED · NET R</small></h2>
     <p>Same forward model for each cohort, starting at the first full session after observation.
-    Correlated rule signals can overlap. Pending or missing bars have no realized score.</p>"""
+    Setups still marked watching are excluded. Correlated rule signals can overlap.
+    Pending or missing bars have no realized score.</p>"""
     content += table(
         ["Cohort", "Resolved", "Pending", "Mean net R"],
         [

@@ -11,8 +11,8 @@ from datetime import UTC, date, datetime, timedelta
 import pandas as pd
 from ib_async import IB, ContFuture, Contract, ContractDetails, Forex, Future, StartupFetch, Stock
 
-from .markets import Blocked, Clock, Instrument, clock, window
-from .research import Result, research
+from .markets import END_BUFFER, Blocked, Clock, Instrument, Waiting, clock, entry_deadline, window
+from .research import Result, bar_exit, research, risk_distance
 from .risk import PAPER_PORTS, Journal, Plan, Quote, account_diagnostic, account_guard, plan
 
 
@@ -135,8 +135,10 @@ def check_contract(detail: ContractDetails, ins: Instrument, now: datetime):
     if not {"LMT", "STP"} <= supported:
         raise Blocked("No verified limit and stop order support")
     sessions = detail.liquidSessions() if ins.sec == "STK" else detail.tradingSessions()
-    if not any(s.start <= now < s.end for s in sessions):
-        raise Blocked("Contract is outside the broker's trading hours")
+    ends = [s.end for s in sessions if s.start <= now < s.end]
+    if not ends:
+        raise Waiting("Contract is outside the broker's trading hours")
+    return min(ends)
 
 
 def get_bars(ib: IB, ins: Instrument, c: Contract, duration: str) -> pd.DataFrame:
@@ -161,6 +163,40 @@ def get_bars(ib: IB, ins: Instrument, c: Contract, duration: str) -> pd.DataFram
 def opening_price(raw: pd.DataFrame, day: date) -> float | None:
     today = raw.loc[raw.date == day, "open"]
     return float(today.iloc[0]) if len(today) == 1 else None
+
+
+def intact_setup(study: Study, raw: pd.DataFrame) -> float:
+    """Use the incomplete bar only to invalidate a missed exit, never as an ML input."""
+    r = study.result
+    today = raw.loc[raw.date == study.session.session]
+    if today.empty:
+        raise Waiting("Current session opening print is unavailable")
+    if len(today) != 1 or raw.date.iloc[-1] != study.session.session:
+        raise Blocked("Ambiguous current session price range")
+    row = today.iloc[0]
+    op, hi, lo, last = (float(row[k]) for k in ("open", "high", "low", "close"))
+    if not all(math.isfinite(x) and x > 0 for x in (op, hi, lo, last)) or not (
+        lo <= min(op, last) <= max(op, last) <= hi
+    ):
+        raise Blocked("Invalid current session OHLC for delayed entry")
+    if r.instrument.sec != "FUT":
+        prior = raw.loc[raw.date == study.session.closed, "close"]
+        if len(prior) != 1 or not math.isclose(
+            float(prior.iloc[0]), r.close, abs_tol=r.instrument.tick
+        ):
+            raise Blocked("Prior close changed since the daily study")
+        if study.opening is not None and not math.isclose(
+            study.opening, op, abs_tol=r.instrument.tick
+        ):
+            raise Blocked("Opening print changed since the daily study")
+    # Guard an exact fractional-tick touch against subtraction roundoff.
+    eps = r.instrument.tick * 1e-8
+    hit = bar_exit(
+        op, risk_distance(r.atr, r.instrument.tick), r.candidate.side, op, hi + eps, lo - eps
+    )
+    if hit:
+        raise Blocked(f"Daily setup expired. Modeled {hit[1]} already touched since the open")
+    return op
 
 
 def read_quote(ib: IB, contract: Contract, opening: float) -> Quote:
@@ -190,12 +226,12 @@ def read_quote(ib: IB, contract: Contract, opening: float) -> Quote:
                     1,
                     ticker.halted in (1, 2),
                 )
-        raise Blocked("No fresh two-sided streaming quote with sizes")
+        raise Waiting("No fresh two-sided streaming quote with sizes")
     finally:
         ib.cancelMktData(contract)
 
 
-class Occupied(Blocked):
+class Occupied(Waiting):
     """Open orders or exposure prevent another parent."""
 
 
@@ -409,7 +445,7 @@ class Broker:
             raise Blocked("Insufficient pre-window history for a complete five-year test")
         return Study(research(w, ins), c, details, opening_price(raw, c.session), w.frame)
 
-    def submit(self, s: Study, journal: Journal, report) -> str:
+    def submit(self, s: Study, journal: Journal, report, *, full_session=False) -> str:
         """One guarded order group. Never retry after beginning a submission."""
         if not self.expected:
             raise Blocked("Read-only mode")
@@ -417,18 +453,28 @@ class Broker:
         r, day, d = s.result, s.session.session, s.details
         ins = r.instrument
         now = self.now()
-        if (
-            not r.approved
-            or not s.session.accepts(now)
-            or s.session != clock(ins.sec, now)
-            or r.dates[-1] != s.session.closed.isoformat()
-        ):
+        cutoff = entry_deadline(ins.sec, s.session, now, full_session)
+        if not r.approved or r.dates[-1] != s.session.closed.isoformat():
             raise Blocked("No validated decision in the current entry window")
         version = journal.check(day, ins.symbol)
         opening = s.opening
+        if full_session:
+            # The daily study may be many hours old. Never reuse stale session
+            # metadata or follow a changed front month with yesterday's studies.
+            current, fresh = resolve(self.ib, ins)
+            if fresh.contract.conId != d.contract.conId or current.tick != ins.tick:
+                raise Blocked("Contract or tick changed since the daily study")
+            d = fresh
         if ins.sec == "FUT":
             d = future_delivery(self.ib, ins, d.contract, day, journal)
+        broker_end = check_contract(d, ins, now)
+        if full_session:
+            cutoff = min(cutoff, broker_end - END_BUFFER)
+            if now >= cutoff:
+                raise Waiting("Broker trading interval ending in 90 seconds or less")
+        if ins.sec == "FUT" or full_session:
             front = get_bars(self.ib, ins, d.contract, "10 D")
+        if ins.sec == "FUT":
             prior = front.loc[front.date == s.session.closed, "close"]
             if (
                 len(prior) != 1
@@ -437,9 +483,10 @@ class Broker:
             ):
                 raise Blocked("Continuous and front prices disagree")
             opening = opening_price(front, day)
+        if full_session:
+            opening = intact_setup(s, front)
         if not opening:
             raise Blocked("Current session opening print is unavailable")
-        check_contract(d, ins, now)
         refs = self.sync(journal)
         nav = flat_nav(self.ib, account)
         ref = reference(day, d.contract)
@@ -463,11 +510,15 @@ class Broker:
         if flat_nav(self.ib, account) < nav:
             raise Blocked("NAV changed. Refresh the study.")
         now = self.now()
-        if not s.session.accepts(now) or (now - q.received).total_seconds() > 5:
-            raise Blocked("Quote or opening window expired before routing")
+        entry_deadline(ins.sec, s.session, now, full_session)
+        check_contract(d, ins, now)
+        if now >= cutoff:
+            raise Blocked("Entry window expired before routing")
+        if not -1 <= (now - q.received).total_seconds() <= 5:
+            raise Waiting("Quote expired before routing")
         deadline = time.monotonic() + min(
             5 - (now - q.received).total_seconds(),
-            (s.session.opening + timedelta(minutes=15) - now).total_seconds(),
+            (cutoff - now).total_seconds(),
         )
         self.verify()
         journal.reserve(

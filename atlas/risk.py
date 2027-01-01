@@ -9,7 +9,7 @@ from datetime import datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
 from .journal import Journal as Journal
-from .markets import Blocked
+from .markets import Blocked, Waiting
 from .research import MIN_FORECAST, TARGET_R, Result, gates, risk_distance
 
 RISK_FRACTION = 0.0025
@@ -136,13 +136,13 @@ def plan(result: Result, q: Quote, nav: float, now: datetime) -> Plan:
     spread = 10000 * (q.ask - q.bid) / q.bid
     max_spread = {"STK": 8, "CASH": 2.5, "FUT": 6}[ins.sec]
     if spread > max_spread:
-        raise Blocked(f"Spread {spread:.2f} bp exceeds {max_spread} bp")
+        raise Waiting(f"Spread {spread:.2f} bp exceeds {max_spread} bp")
     side = r.side
     if side not in (-1, 1):
         raise Blocked("No direction")
     price = round_tick(q.ask if side == 1 else q.bid, ins.tick, side == 1)
     if abs(price - q.opening) > 0.20 * result.atr or abs(price - result.close) > 1.5 * result.atr:
-        raise Blocked(
+        raise Waiting(
             f"Distance from open {abs(price - q.opening) / result.atr:.3f} ATR (max 0.20), from close {abs(price - result.close) / result.atr:.3f} ATR (max 1.50)"
         )
     distance = risk_distance(result.atr, ins.tick)

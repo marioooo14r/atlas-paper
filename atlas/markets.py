@@ -41,6 +41,10 @@ class Blocked(ValueError):
     """A missing prerequisite. Never substitute a different product or made-up price."""
 
 
+class Waiting(Blocked):
+    """A temporary condition before reservation. Only full-session mode can keep watching."""
+
+
 @dataclass(frozen=True)
 class Instrument:
     symbol: str
@@ -235,6 +239,46 @@ def window(raw: pd.DataFrame, asof: date, sec: str) -> Window:
 
 
 MARKETS = {"STK": "Stocks / ETFs", "CASH": "FX", "FUT": "Futures"}
+END_BUFFER = timedelta(seconds=90)  # 75-second parent lifetime and a safety allowance
+
+
+@dataclass(frozen=True)
+class Period:
+    sec: str
+    day: date
+    opening: datetime
+    cutoff: datetime
+
+    def active(self, now):
+        return self.opening <= now < self.cutoff
+
+
+def period(sec, now):
+    """Current or next full entry period, labeled with its closing date."""
+    if now.tzinfo is None or sec not in MARKETS:
+        raise Blocked("Expected a time zone and known market")
+    for day, opening, closing in schedule(sec, now.astimezone(NY).date()):
+        cutoff = closing - END_BUFFER
+        if opening < cutoff and now < cutoff:
+            return Period(sec, day, opening, cutoff)
+    raise Blocked(f"No session calendar available for {sec}")
+
+
+def entry_deadline(sec, session, now, full_session=False):
+    """The broker always derives its own deadline, independent of the runner's timers."""
+    if session != clock(sec, now):
+        raise Blocked("Session changed. A new daily study is required")
+    if full_session:
+        p = period(sec, now)
+        if p.day == session.session and p.opening == session.opening and p.active(now):
+            return p.cutoff
+    elif session.accepts(now):
+        return session.opening + timedelta(minutes=15)
+    raise Blocked("Outside the current entry window")
+
+
+def local_times(t):
+    return f"Bucharest {t.astimezone(RO):%Y-%m-%d %H:%M:%S %Z}  |  New York {t.astimezone(NY):%Y-%m-%d %H:%M:%S %Z}"
 
 
 def next_window(secs, now, seen=()):
