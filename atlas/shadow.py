@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict
-from datetime import date
+from datetime import date, datetime
 
 from .config import Costs
 from .journal import clean
-from .markets import NY, clock, schedule
+from .markets import NY, Blocked, clock, schedule
 from .research import bar_exit, gates, risk_distance
 
 
@@ -103,8 +103,12 @@ def rows_for(result, day, stamp, selection=None):
 def save(journal, row, model=None):
     with journal.db(True) as db:
         db.execute(
-            """INSERT OR IGNORE INTO decisions(day,symbol,rule,stamp,stage,reason,ref,model)
-            VALUES (:day,:symbol,:rule,:stamp,:stage,:reason,:ref,:model)""",
+            """INSERT INTO decisions(day,symbol,rule,stamp,stage,reason,ref,model)
+            VALUES (:day,:symbol,:rule,:stamp,:stage,:reason,:ref,:model)
+            ON CONFLICT(day,symbol,rule) DO UPDATE SET
+                stamp=excluded.stamp,stage=excluded.stage,reason=excluded.reason,ref=excluded.ref
+            WHERE decisions.stage='watching' AND decisions.ref IS NULL
+            AND decisions.outcome IS NULL""",
             {**row, "model": json.dumps(model, allow_nan=False) if model else None},
         )
 
@@ -113,12 +117,14 @@ def decided(journal, day, symbol):
     with journal.db() as db:
         return bool(
             db.execute(
-                "SELECT 1 FROM decisions WHERE day=? AND symbol=?", (str(day), symbol)
+                """SELECT 1 FROM decisions WHERE day=?1 AND symbol=?2
+                   UNION ALL SELECT 1 FROM entries WHERE day=?1 AND symbol=?2 LIMIT 1""",
+                (str(day), symbol),
             ).fetchone()
         )
 
 
-def capture(journal, result, day, stamp, selection=None):
+def capture(journal, result, day, stamp, selection=None, *, cutoff=None):
     """Freeze parameters and the first strictly future opening before any outcome is known."""
     ins = result.instrument
     first = next(
@@ -138,7 +144,41 @@ def capture(journal, result, day, stamp, selection=None):
                 multiplier=ins.multiplier,
                 sec=ins.sec,
             )
+            if row["stage"] == "watching":
+                if cutoff is None:
+                    raise Blocked("A session cutoff is required to watch a setup")
+                model["cutoff"] = cutoff.isoformat()
         save(journal, row, model)
+
+
+def watches(journal, now, *, recover=True):
+    """Resolve expired watches or a crash after reservation. Never reopen a decision."""
+    pending = {}
+    with journal.db(True) as db:
+        rows = db.execute("""SELECT d.rowid AS id, d.day, d.symbol, d.rule, d.model, d.reason,
+                       e.state, e.ref, e.status
+                FROM decisions d LEFT JOIN entries e ON d.day=e.day AND d.symbol=e.symbol
+                WHERE d.stage='watching'""").fetchall()
+        for r in rows:
+            data = json.loads(r["model"])
+            key = (date.fromisoformat(r["day"]), r["symbol"])
+            if r["state"]:
+                if not recover:  # Only the exclusive paper runner may reconcile a reservation.
+                    continue
+                stage = {"unfilled": "unfilled", "open": "submitted", "closed": "submitted"}.get(
+                    r["state"], "unconfirmed"
+                )
+                reason = "Recovered from the session journal. " + r["status"]
+            elif now >= datetime.fromisoformat(data["cutoff"]):
+                stage, reason = "session", "Entry window ended. Last check: " + r["reason"]
+            else:
+                pending[key] = (r["rule"], data["side"], data["sec"])
+                continue
+            db.execute(
+                "UPDATE decisions SET stage=?, reason=?, ref=? WHERE rowid=?",
+                (stage, clean(reason), r["ref"], r["id"]),
+            )
+    return pending
 
 
 def outcome(model, frame):
@@ -197,7 +237,7 @@ def comparison(snapshot):
     )
     groups = {"taken": [], "skipped": [], "unfilled": [], "unconfirmed": []}
     for row in snapshot["decisions"]:
-        if not row["tracked"]:
+        if not row["tracked"] or row["stage"] == "watching":
             continue
         group = "skipped"
         if row["ref"]:

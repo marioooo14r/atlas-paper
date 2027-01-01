@@ -13,6 +13,12 @@ For a concrete example, 40% wins averaging +1.9 R and 60% other trades averaging
 - A gap through the stop exits at the open. A favorable gap past target pays at most the target. Otherwise a double touch loses 1 R before costs. The simulation treats the stop and target as standing orders and has no separate time exit.
 - Each rule trades independently, with no overlapping trades within its path. Open trades at a sample boundary are excluded and counted. Each path restarts flat at the split. The final signal has no known exit. It is eligible for scoring only.
 
+### Timing of later paper entries
+
+Full-session mode keeps the same daily model, entry price bands and risk limits. The five-year study, calibration and walk-forward scores still use next-open fills. The runner refreshes the current session range as a separate veto. If a bracket modeled from the session open would already have touched its stop or target, the signal expires even if price has since returned. This range check cannot reconstruct tick ordering or guarantee that a late fill resembles the open.
+
+Eligibility at a later time depends on intraday prices, spreads and account availability. This changes which signals could fill. Evaluating that timing requires independent intraday histories or forward paper observations. The shadow comparison still starts at the next full session after observation. It is not an intraday execution backtest.
+
 ### The 20 candidate rules
 
 The table describes the long side. The short side mirrors it using declining trends, upper extremes or opposite thresholds as appropriate. All levels are daily. Inspect [the signal code](../atlas/strategies.py) for exact arithmetic.

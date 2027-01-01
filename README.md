@@ -1,4 +1,4 @@
-# Atlas Paper v2
+# Atlas Paper v2.1
 
 **Experimental research framework for supervised Interactive Brokers paper trading. Not financial advice.** There is no live mode. The 20 daily rules are candidates. A research pass, a simulated fill and a profitable trade are three different outcomes.
 
@@ -17,7 +17,17 @@ python -m atlas --demo
 
 The local HTML opens automatically. Use `--no-open` on a headless machine. Look in `reports/demo/latest.html` for two observations, resolved and pending shadow setups, and the five-year study. `atlas/sample.csv` is a redistributable synthetic OHLC series with anonymous symbol SAMPLE. It uses US session dates and seeded random prices. It contains no customer or exchange data. Demo decisions live in temporary storage and never enter your paper journal.
 
-## What happens at an opening?
+## Choose when Atlas can enter
+
+After the connection and read-only checks below, select **4** in `Start.cmd`. Choose **F** for full sessions or **O** for the opening 15 minutes. A separate **Y** confirmation enables the supervised paper runner. **N** goes back.
+
+**Full session** can start midday. Atlas studies each open market immediately and watches qualified setups roughly every five minutes. It also wakes when a selected market opens or reaches its entry cutoff. New submissions stop 90 seconds before the scheduled close or an earlier broker trading break. The console shows times in Bucharest and New York. Refresh the local report to see which setups are still marked *watching* and why.
+
+The 20 rules still use the last completed daily candle. A fresh quote can make a pending setup eligible later. The entry must remain within 0.20 ATR of the opening print and 1.50 ATR of the prior close. A setup expires if the reported session range has already touched its modeled opening stop or target. A submitted, expired, cancelled or rejected order cannot be tried again. Both modes use the same local journal and attempt cap.
+
+**Later entries are experimental.** The five-year test and win estimates assume next-open executions. They cannot establish the performance of entries made later in the day. See the [full-session guide](docs/operations.md#full-session-mode) for the CLI, safeguards and timing limitations.
+
+## How Atlas evaluates an entry
 
 Atlas requests up to six years of daily prices for each selected instrument. It uses the last five calendar years through the most recent **completed** session and requires 200 earlier seed bars for paper entries.
 
@@ -34,12 +44,14 @@ Atlas requests up to six years of daily prices for each selected instrument. It 
 1. Stop older runners before upgrading. Keep `~/.atlas-paper/` intact. Verify the **Paper Trading** banner independently in TWS. In the paper API settings enable socket clients on localhost. Use 7497 for TWS Paper or 4002 for Gateway Paper. Keep **Read-Only API** enabled for testing and scans.
 2. In `Start.cmd` choose your paper application. Option **1** tests the socket and shows masked account eligibility. Option **2** runs read-only research. Option **3** opens the latest report. Check instrument dates, errors and thresholds.
 3. Option **4** is exclusively for supervised paper submissions and requires explicit confirmation, a dedicated flat USD-base account and a matching full DU or DUR ID entered locally. Order submission requires write access in the verified paper session. Never enable it on a live session. Ports and identifier patterns alone cannot certify a server. No password belongs in Atlas.
-4. The console shows the next 15-minute window in Bucharest and New York, time remaining, attempts used and slots left. It refreshes while waiting. The HTML is a snapshot. Waiting does not imply a scan took place. Keep the computer awake with TWS running. No automatic catch-up.
+4. The console shows the session schedule, next check, attempts used and slots left. It refreshes while waiting. The HTML is a snapshot. Keep the computer awake with TWS running. Starting late in full-session mode considers current eligibility only.
 5. Review `reports/latest.html` and `reports/latest.json`. Expand a session for every skip reason, then an instrument for the 20 rules. `reports/paper.html` and `paper.json` preserve the last paper report across later scans. `trades.csv` contains historical simulations only. Keep all output private.
 
 **Ctrl+C and option 5 stop new entries only. Outstanding brackets and positions remain in TWS.** Inspect every fill, partial fill, cancellation and exit leg. Option 6 requires manual reconciliation. Never clear a journal to force a retry. See the [recovery checklist](docs/operations.md).
 
 ## Markets and timing
+
+The table gives the **O** windows. **F** starts at the same time and can continue until the entry cutoff. On an ordinary US stock session, that means 09:30 through just before 15:58:30 New York time. Broker hours, holidays, early closes, the risk checks and data availability can further restrict entry.
 
 | Instruments | Product | Typical opening window, New York |
 | --- | --- | --- |
